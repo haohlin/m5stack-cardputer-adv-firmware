@@ -1051,17 +1051,33 @@ void haltAndStopCrypto() {
   rfid.PCD_StopCrypto1();
 }
 
+struct Gen1aDiag {
+  const char* stage = "not_tried";
+  byte status = 0;
+  byte received = 0;
+  byte validBits = 0;
+  byte firstByte = 0;
+};
+
 // Clean Gen1a Chinese Magic backdoor (0x40 7-bit -> 0x0A, 0x43 8-bit -> 0x0A).
 // Avoids MFRC522_I2C::MIFARE_OpenUidBackdoor(), whose pinned upstream code
 // passes an uninitialized `received` length and invalid `validBits = 8`.
-bool openGen1aBackdoor() {
+bool openGen1aBackdoor(Gen1aDiag* diag = nullptr) {
   haltAndStopCrypto();
+  delay(2);
   byte response[32] = {};
 
   byte cmd = 0x40;
   byte validBits = 7;
   byte received = sizeof(response);
   byte status = rfid.PCD_TransceiveData(&cmd, 1, response, &received, &validBits, 0, false);
+  if (diag) {
+    diag->stage = "cmd_40";
+    diag->status = status;
+    diag->received = received;
+    diag->validBits = validBits;
+    diag->firstByte = received > 0 ? response[0] : 0;
+  }
   if (status != MFRC522_I2C::STATUS_OK || received != 1 || validBits != 4 || response[0] != 0x0A) {
     return false;
   }
@@ -1070,7 +1086,18 @@ bool openGen1aBackdoor() {
   validBits = 0;  // 0 = all 8 bits valid in BitFramingReg[2:0]
   received = sizeof(response);
   status = rfid.PCD_TransceiveData(&cmd, 1, response, &received, &validBits, 0, false);
-  return status == MFRC522_I2C::STATUS_OK && received == 1 && validBits == 4 && response[0] == 0x0A;
+  if (diag) {
+    diag->stage = "cmd_43";
+    diag->status = status;
+    diag->received = received;
+    diag->validBits = validBits;
+    diag->firstByte = received > 0 ? response[0] : 0;
+  }
+  if (status == MFRC522_I2C::STATUS_OK && received == 1 && validBits == 4 && response[0] == 0x0A) {
+    if (diag) diag->stage = "open";
+    return true;
+  }
+  return false;
 }
 
 String scanI2cBus() {
@@ -2179,6 +2206,10 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   //    on Gen2/CUID cards). Always validate BCC/SAK/ATQA before writing block 0
   //    to avoid permanently bricking a Gen2/CUID card.
   String postUid = destUid;
+  byte gen2WriteStatus = 0;
+  byte gen1aWriteStatus = 0;
+  Gen1aDiag gen1aDiag;
+  const char* block0VerifyState = "not_run";
   auto readMatchesBlock0 = [&]() {
     byte readBuf[18] = {};
     byte readLen = sizeof(readBuf);
@@ -2186,9 +2217,13 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
            readLen == 18 && memcmp(readBuf, dump.data[0], kClassicBlockSize) == 0;
   };
   auto verifyBlock0OnCard = [&]() -> bool {
-    if (!wakeAndSelectCard(3)) return false;
+    if (!wakeAndSelectCard(3)) {
+      block0VerifyState = "select_failed";
+      return false;
+    }
     postUid = uidToString();
     if (postUid != dump.sourceUid) {
+      block0VerifyState = "uid_unchanged";
       haltAndStopCrypto();
       return false;
     }
@@ -2200,7 +2235,10 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
     if (authenticateDestSector(0, postUid, dump, alreadySel, gone, keyCache, keyType, key) ||
         (magicGen1 && openGen1aBackdoor())) {
       verified = readMatchesBlock0();
+      block0VerifyState = verified ? "verified" : "block0_mismatch";
       haltAndStopCrypto();
+    } else {
+      block0VerifyState = "auth_failed";
     }
     return verified;
   };
@@ -2211,6 +2249,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
                                                  : rfidInferUidSizeFromString(dump.sourceUid.c_str());
     if (destUidSize != 4 || !rfidBlock0ValidFor4ByteClone(dump.data[0], srcUidLen)) {
       writeFailures++;
+      block0VerifyState = "invalid_source_block0";
       emitBlockError("clone_block0_invalid", 0, 0, MFRC522_I2C::STATUS_INVALID);
       emitMessage("error", "block 0 safety guard: need 4-byte UID with valid BCC/SAK/ATQA (src=" +
                                String(srcUidLen) + "B, dest=" + String(destUidSize) + "B)");
@@ -2224,23 +2263,25 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
         byte key[kClassicKeySize] = {};
         if (authenticateDestSector(0, destUid, dump, alreadySel, cardGoneDuringGen2,
                                    keyCache, keyType, key)) {
-          const byte wrStatus = writeBlockWithKeyBFallback(
+          gen2WriteStatus = writeBlockWithKeyBFallback(
               0, 0, dump.data[0], destUid, dump, false,
               keyCache, keyType, key, cardGoneDuringGen2);
           haltAndStopCrypto();
-          if (wrStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
+          if (gen2WriteStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
             block0Written = true;
             blocksWritten++;
           }
+        } else {
+          gen2WriteStatus = MFRC522_I2C::STATUS_ERROR;
         }
       }
 
       // Attempt 2: gen1a backdoor — ONLY when gen2 did not succeed and card is
       // still present (avoids sending 0x40/0x43 to a lifted or working CUID card).
       if (!block0Written && !cardGoneDuringGen2 && wakeAndSelectCard(1)) {
-        if (openGen1aBackdoor()) {
-          const byte wrStatus = rfid.MIFARE_Write((byte)0, dump.data[0], kClassicBlockSize);
-          if (wrStatus == MFRC522_I2C::STATUS_OK) {
+        if (openGen1aBackdoor(&gen1aDiag)) {
+          gen1aWriteStatus = rfid.MIFARE_Write((byte)0, dump.data[0], kClassicBlockSize);
+          if (gen1aWriteStatus == MFRC522_I2C::STATUS_OK) {
             magicGen1 = true;
             // While Gen1a backdoor is open, retry any data blocks that failed
             // normal auth in Step 1 (e.g. reused Gen1a card with unknown keys).
@@ -2256,7 +2297,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
             }
           }
           haltAndStopCrypto();
-          if (wrStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
+          if (gen1aWriteStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
             block0Written = true;
             blocksWritten++;
           } else {
@@ -2267,7 +2308,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
 
       if (!block0Written) {
         writeFailures++;
-        emitBlockError("clone_block0", 0, 0, MFRC522_I2C::STATUS_ERROR);
+        emitBlockError("clone_block0", 0, 0, gen1aWriteStatus ? gen1aWriteStatus : gen2WriteStatus);
       }
     }
   }
@@ -2344,6 +2385,18 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   Serial.print(magicGen1 ? "true" : "false");
   Serial.print(",\"block0_written\":");
   Serial.print(block0Written ? "true" : "false");
+  Serial.print(",\"block0_verify\":");
+  printJsonString(block0VerifyState);
+  Serial.print(",\"gen2_status\":");
+  Serial.print(gen2WriteStatus);
+  Serial.print(",\"gen1a_stage\":");
+  printJsonString(gen1aDiag.stage);
+  Serial.print(",\"gen1a_status\":");
+  Serial.print(gen1aDiag.status);
+  Serial.print(",\"gen1a_resp\":");
+  Serial.print(gen1aDiag.firstByte);
+  Serial.print(",\"gen1a_wr_status\":");
+  Serial.print(gen1aWriteStatus);
   Serial.print(",\"blocks_written\":");
   Serial.print(blocksWritten);
   Serial.print(",\"trailers_written\":");
