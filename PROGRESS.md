@@ -76,9 +76,17 @@
 
 ## Latest verification
 
-- RFID2 v1.6.0 Launcher-OTA build: Flash 620,293 B / 12.0%, RAM 28,544 B /
-  8.7%, passing 7/7 RFID2 security + protocol ASan/UBSan tests and root
-  Cardputer tool checks.
+- RFID2 v1.6.0 Launcher-OTA build (620,672 B, Flash 620,301 B / 12.0%, RAM
+  28,544 B / 8.7%, commit `aad34c6ffd5a`) passed 7/7 RFID2 security + protocol
+  ASan/UBSan tests and root Cardputer tool checks, was staged via Launcher USB
+  MSC, installed on physical Cardputer ADV, and verified live over `/dev/cu.usbmodem2101`:
+  - Boot, version (`1.6.0`), I2C `0x28` (`rfid_ver=0x15`), microSD persistence,
+    and 64/64-block reads of both `73 30 7B 52` (Slot 1) and `D7 07 ED 56` (Slot 2) passed.
+  - Full unified WRITE of Slot 1 (`73 30 7B 52`) onto Gen2/CUID magic card
+    `D7 07 ED 56` succeeded end-to-end: `result=ok`, `post_uid="73 30 7B 52"`,
+    `uid_status="copied_gen2"`, `uid_verified=true`, `block0_verify="verified"`,
+    `gen2_status=1`, `gen1a_stage="not_tried"`, `blocks_written=48`,
+    `write_failures=0`.
 - RFID2 v1.5.11 verified live on physical Cardputer ADV + Unit RFID2 (I2C
   `0x28`, `rfid_ver=0x15`, `sd_ready=true`): 64-block read dropped from 11.34s
   (v1.5.9) to 1.71s; `probe` and `verify` confirmed 47/47 data blocks written
@@ -117,9 +125,9 @@
 
 ## Pending hardware proof
 
-- Install the current RFID2 artifact through Launcher on physical Cardputer ADV.
+- RFID2 v1.6.0: Gen1a backdoor live card proof (Gen2/CUID 48/48 write + UID
+  verification and M5Stack F08 47/47 fixed-UID write already verified on hardware).
 - Install Claude Buddy v1.4.0 through Launcher on physical Cardputer ADV.
-- RFID2: boot/version/status, RFID2 I2C detection, read-only card scan.
 - Claude Buddy: boot, USB serial, BLE advertising/pairing, permission prompt.
 - Orca Buddy: install current v0.1.8 artifact through Launcher, then pair through
   Orca Command Palette while a USB **data** serial port is present. Wi-Fi only
