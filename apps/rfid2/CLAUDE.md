@@ -41,7 +41,7 @@ SD card layout: `tools/` (RFID2, Claude Buddy…), `games/`, `apps/`, `downloads
 esptool is **only** used to restore the launcher if it is ever wiped:
 `0x0 /tmp/launcher-bins/Launcher-m5stack-cardputer.bin`
 - Serial command surface (115200): `status slots next ui mode read|write|clone
-  slot <1-4> scan store [slot] [confirm] dump [slot] write [slot] confirm
+  slot <1-4> scan probe verify [slot] store [slot] [confirm] dump [slot] write [slot] confirm
   clone [slot] confirm write-block <block> <32hex> confirm (always rejected) keys key add|clear|reset
   trailers on|off sd clear [slot]|all confirm reset-rfid version help`.
 
@@ -72,26 +72,34 @@ esptool is **only** used to restore the launcher if it is ever wiped:
   in `setup()` before `initSdStorage()`. Same fix is in the M5Stack Launcher
   (boards/m5stack-cardputer/interface.cpp:84).
 - **Slot model.** 4 `StoredDump` slots (RAM), each a full MIFARE 1K image with
-  per-sector working Key A + readable mask. Persisted to `/rfid/slot*.dump` text
-  files and reloaded on boot when SD is present; key dictionary persists to
+  per-sector working Key A + Key B + readable mask. Persisted to `/rfid/slot*.dump`
+  text files and reloaded on boot when SD is present; key dictionary persists to
   `/rfid/keys.txt`. On load, counts are recomputed from parsed data (don't trust
   the stored `counts` line).
-- **Multi-key dictionary auth.** `authenticateSectorWithDictionary()` tries each
-  dict key (FF first) as Key A, re-selecting after a failed auth. Seeded with
-  public defaults in `seedDefaultKeyDictionary()`. Unknown-key sectors are simply
-  reported failed (no Crypto1 cracking — see "Future / out of scope" below).
+- **Multi-key dictionary auth.** `authenticateSectorWithKeyType()` tries
+  `FFFFFFFFFFFF` first, then last-working / stored slot priority keys, then the
+  rest of `mifareKeys`, supporting both Key A and Key B (with Key B write
+  fallback on NACK), verifying `Status2Reg` `MFCrypto1On`, and checking UID
+  identity on every re-select. Seeded with public defaults in
+  `seedDefaultKeyDictionary()`. Unknown-key sectors are simply reported failed
+  (no Crypto1 cracking — see "Future / out of scope" below).
 - **Navigation** is two-row: **Up/Down** (`;`/`.`) pick the focused row (mode tabs
   vs slot strip), **Left/Right** (`,`/`/`) move within it; a left-edge caret marks
   the focused row (selected items keep their accent colour either way). `R`/`W`/`C`
   jump mode, `1-4` jump slot, Enter run/arm, Del clear, backtick cancel. **M** opens
-  the options overlay (brightness + 5-level sound, default off; Esc/Back/M closes,
-  saved to `config.txt`). Boot shows an animated splash that waits for any key.
+  the options overlay (brightness, 5-level sound default off, clone trailers
+  default off; Esc/Back/M closes, saved to `config.txt`). Boot shows an animated
+  splash that waits for any key.
 - **Three modes / actions** (UI tabs READ/WRITE/CLONE):
-  - WRITE = safe: data blocks only (no block 0, no trailers), dest auth via dict.
-  - CLONE = full: data + block 0/UID via library `MIFARE_OpenUidBackdoor` (gen1a,
-    exact 16-byte) with `MIFARE_SetUid` fallback (gen2). **Sector-trailer writing
-    is gated behind `cloneWriteTrailers` (off by default) — a bad access-bit write
-    can permanently brick a sector.** Magic card required for UID/block-0 writes.
+  - WRITE = safe: data blocks only with readback verification (no block 0, no
+    trailers), dest auth via Key A / Key B dict.
+  - CLONE = full: data blocks first, then block 0/UID (gen2/CUID direct
+    authenticated write first, then clean `openGen1aBackdoor()` fallback — avoiding
+    the pinned library's uninitialized-length `MIFARE_OpenUidBackdoor()` — with
+    BCC/SAK/ATQA safety guard and post-write UID + block-0 verification), then
+    sector trailers LAST when `cloneWriteTrailers` is enabled (off by default,
+    with access-bit complement validation). Magic card required for UID/block-0
+    writes.
 - **UI is a 240×135 TFT HUD** (`drawHome`) with a per-mode accent (green/amber/red).
   `drawLines` paints full-screen result/notice screens and sets
   `resultScreenActive` so the preview poll won't repaint over a result.

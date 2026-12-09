@@ -9,6 +9,7 @@
 #include <set>
 
 #include "security_utils.h"
+#include "rfid_protocol.h"
 
 namespace {
 constexpr char kFwName[] = "m5stack-cardputer-adv-rfid2";
@@ -16,7 +17,7 @@ constexpr char kFwName[] = "m5stack-cardputer-adv-rfid2";
 // output also read the runtime app description (esp_app_get_description())
 // which is always accurate for the actually-running binary regardless of
 // which OTA slot it was installed to.
-constexpr char kFwVersion[] = "1.5.9";
+constexpr char kFwVersion[] = "1.5.11";
 constexpr uint8_t kRfidI2cAddress = 0x28;
 constexpr int kRfidResetPin = -1;
 constexpr int kGroveSda = 2;
@@ -67,6 +68,8 @@ bool rfidReady = false;
 uint32_t lastStatusMs = 0;
 String lastI2cScan = "unknown";
 String serialCommand;
+byte lastAtqa[2] = {};
+byte lastRfidVersionReg = 0;
 
 struct LastCard {
   bool valid = false;
@@ -85,15 +88,18 @@ struct StoredDump {
   String sourceType;
   uint32_t storedAtMs = 0;
   uint8_t sourceUidSize = 0;
+  uint8_t sourceSak = 0;
   uint8_t blocksRead = 0;
   uint8_t sectorsRead = 0;
   uint8_t sectorsFailed = 0;
   bool readable[kClassic1kBlocks] = {};
   byte data[kClassic1kBlocks][kClassicBlockSize] = {};
-  // Per-sector Key A that successfully authenticated during the read. Used so a
-  // later write/clone can re-auth non-default-key cards and rebuild trailers.
+  // Per-sector Key A and Key B discovered during the read. Used so a later
+  // write/clone can re-auth non-default-key cards and rebuild trailers safely.
   bool keyKnown[kClassic1kSectors] = {};
   byte keyA[kClassic1kSectors][kClassicKeySize] = {};
+  bool keyBKnown[kClassic1kSectors] = {};
+  byte keyB[kClassic1kSectors][kClassicKeySize] = {};
 };
 
 enum class UiMode : uint8_t {
@@ -120,10 +126,11 @@ uint8_t focusRow = 0;
 constexpr uint8_t kFocusModeRow = 0;
 constexpr uint8_t kFocusSlotRow = 1;
 
-// Options overlay (opened with M): screen brightness + sound (default OFF).
+// Options overlay (opened with M): screen brightness, sound (default OFF), and
+// clone trailer writes (default OFF).
 bool optionsOpen = false;
-uint8_t optionIndex = 0;            // 0 = brightness, 1 = sound
-constexpr uint8_t kOptionCount = 2;
+uint8_t optionIndex = 0;            // 0 = brightness, 1 = sound, 2 = trailers
+constexpr uint8_t kOptionCount = 3;
 constexpr uint8_t kBrightnessLevels = 5;
 uint8_t brightnessLevel = 3;        // 0..4 -> dim..max
 constexpr uint8_t kSoundMax = 5;    // 5 volume steps (shown as 5 segments)
@@ -290,6 +297,13 @@ void beep(uint16_t freq = 2200, uint16_t ms = 20) {
   static const uint8_t vol[kSoundMax + 1] = {0, 50, 100, 150, 205, 255};
   M5.Speaker.setVolume(vol[soundLevel <= kSoundMax ? soundLevel : kSoundMax]);
   M5.Speaker.tone(freq, ms);
+}
+
+String compactUidForHud(const String& uid) {
+  if (uid.length() <= 11) return uid;
+  String compact = uid;
+  compact.replace(" ", "");
+  return compact.substring(0, 16);
 }
 
 // Top status bar: RFID link + SD/key state on the left; USB, charging, and a
@@ -512,7 +526,7 @@ void drawHome(const String& footer = "") {
     d.setTextColor(kColInfo, kColBg);
     d.printf("Slot %u: %ub %us/16  %s",
       (unsigned)(selectedSlot+1), (unsigned)cur.blocksRead,
-      (unsigned)cur.sectorsRead, cur.sourceUid.substring(0,11).c_str());
+      (unsigned)cur.sectorsRead, compactUidForHud(cur.sourceUid).c_str());
   } else {
     d.setTextColor(kColDim, kColBg);
     d.printf("Slot %u: empty", (unsigned)(selectedSlot+1));
@@ -607,7 +621,7 @@ void drawArmedScreen() {
   if (dump.valid)
     d.printf("Slot %u: %ub %us/16  %s",
              (unsigned)(armedSlot+1), (unsigned)dump.blocksRead,
-             (unsigned)dump.sectorsRead, dump.sourceUid.substring(0,11).c_str());
+             (unsigned)dump.sectorsRead, compactUidForHud(dump.sourceUid).c_str());
   else
     d.printf("Slot %u: empty", (unsigned)(armedSlot+1));
 
@@ -666,12 +680,13 @@ void drawOptions() {
   d.setCursor(W - (int)close.length() * kGlyphW - 4, 4);
   d.print(close);
 
-  const int rowH = 20;
+  const int rowH = 19;
+  const int rowGap = 5;
   const int labelX = 8;
   const int valX = 96;
 
   // Brightness row
-  int y = 28;
+  int y = 26;
   bool sel = optionIndex == 0;
   if (sel) d.fillRect(3, y - 3, W - 6, rowH, kColBar);
   d.setTextColor(sel ? kColText : kColDim, sel ? kColBar : kColBg);
@@ -685,7 +700,7 @@ void drawOptions() {
   }
 
   // Sound row — same 5-segment meter; level 0 (no segments) = OFF.
-  y = 28 + rowH + 6;
+  y += rowH + rowGap;
   sel = optionIndex == 1;
   if (sel) d.fillRect(3, y - 3, W - 6, rowH, kColBar);
   d.setTextColor(sel ? kColText : kColDim, sel ? kColBar : kColBg);
@@ -701,6 +716,19 @@ void drawOptions() {
     d.setCursor(valX + kSoundMax * (segW + segGap) + 4, y + 2);
     d.print("OFF");
   }
+
+  // Clone trailers row — writes sector keys + access bits during CLONE.
+  y += rowH + rowGap;
+  sel = optionIndex == 2;
+  if (sel) d.fillRect(3, y - 3, W - 6, rowH, kColBar);
+  d.setTextColor(sel ? kColText : kColDim, sel ? kColBar : kColBg);
+  d.setCursor(labelX, y + 2);
+  d.print("Trailers");
+  const uint16_t pillCol = cloneWriteTrailers ? kColWrite : kColDim;
+  d.fillRect(valX, y, 76, segH, pillCol);
+  d.setTextColor(kColBg, pillCol);
+  d.setCursor(valX + 6, y + 2);
+  d.print(cloneWriteTrailers ? "ON (keys)" : "OFF (safe)");
 
   // Action bar
   const int barY = H - 13;
@@ -853,7 +881,9 @@ bool parseClassicBlockHex(String hex, byte out[kClassicBlockSize]) {
   return true;
 }
 
-bool wakeAndSelectCard();  // defined below; needed by dictionary re-select
+void haltAndStopCrypto();
+bool wakeAndSelectCard(uint8_t maxAttempts = 3);
+bool wakeAndSelectExpectedCard(const String& expectedUid);
 
 // ---- Bruce-style MifareKeysManager (adapted for our SD-only setup) ----------
 // Validates a 12-char uppercase hex string (6 bytes = one MIFARE key).
@@ -923,23 +953,124 @@ void seedDefaultKeyDictionary() {
   for (const char* k : kDefaults) mifareKeys.insert(k);
 }
 
-// Tries every key in mifareKeys as Key A for this sector. Re-selects the card
-// before each attempt (WS1850S / MFRC522-clone requires re-select after any
-// failed/stopped auth — see fix notes). Leaves the card authenticated on
-// success; caller must PCD_StopCrypto1() when done with the sector.
-bool authenticateSectorWithDictionary(uint8_t firstBlock, byte outKey[kClassicKeySize]) {
+// Attempts one key authentication (Key A or Key B) for the given sector.
+// Verifies Status2Reg MFCrypto1On (bit 3) so false STATUS_OK from WS1850S
+// cannot pass, and explicitly returns the PCD to Idle + clears Crypto1 on fail.
+bool tryAuthenticateKey(byte keyType, uint8_t firstBlock, const byte keyBytes[kClassicKeySize],
+                        const String& expectedUid, bool& cardAlreadySelected, bool& cardGone) {
+  if (!cardAlreadySelected) {
+    if (!wakeAndSelectExpectedCard(expectedUid)) {
+      cardGone = true;
+      return false;
+    }
+  }
+  cardAlreadySelected = false;  // consumed; a failed auth drops the card to HALT
   MFRC522_I2C::MIFARE_Key key;
-  for (const auto& hexKey : mifareKeys) {
-    if (!wakeAndSelectCard()) return false;  // card genuinely gone
-    if (!hexKeyToBytes(hexKey, key.keyByte)) continue;
-    if (rfid.PCD_Authenticate(MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A, firstBlock, &key, &rfid.uid) ==
-        MFRC522_I2C::STATUS_OK) {
-      memcpy(outKey, key.keyByte, kClassicKeySize);
+  memcpy(key.keyByte, keyBytes, kClassicKeySize);
+  const byte status = rfid.PCD_Authenticate(keyType, firstBlock, &key, &rfid.uid);
+  if (status == MFRC522_I2C::STATUS_OK &&
+      (rfid.PCD_ReadRegister(MFRC522_I2C::Status2Reg) & 0x08) != 0) {
+    return true;
+  }
+  rfid.PCD_WriteRegister(MFRC522_I2C::CommandReg, MFRC522_I2C::PCD_Idle);
+  rfid.PCD_StopCrypto1();
+  return false;
+}
+
+// Tries FFFFFFFFFFFF first, then optional priority keys (e.g. last working key
+// on this card or stored slot key), then the remaining mifareKeys dictionary.
+// Re-selects and verifies expectedUid before each attempt. Leaves the card
+// authenticated on success; caller must haltAndStopCrypto() when done.
+bool authenticateSectorWithKeyType(byte keyType, uint8_t firstBlock, const String& expectedUid,
+                                   byte outKey[kClassicKeySize], bool& cardAlreadySelected,
+                                   bool& cardGone, const byte* prio1 = nullptr,
+                                   const byte* prio2 = nullptr) {
+  cardGone = false;
+  byte tried[3][kClassicKeySize] = {};
+  uint8_t triedCount = 0;
+
+  auto alreadyTried = [&](const byte candidate[kClassicKeySize]) {
+    for (uint8_t i = 0; i < triedCount; ++i) {
+      if (memcmp(tried[i], candidate, kClassicKeySize) == 0) return true;
+    }
+    return false;
+  };
+  auto tryPriority = [&](const byte candidate[kClassicKeySize]) {
+    if (alreadyTried(candidate)) return false;
+    if (triedCount < 3) {
+      memcpy(tried[triedCount++], candidate, kClassicKeySize);
+    }
+    if (tryAuthenticateKey(keyType, firstBlock, candidate, expectedUid, cardAlreadySelected, cardGone)) {
+      memcpy(outKey, candidate, kClassicKeySize);
       return true;
     }
-    rfid.PCD_StopCrypto1();
+    return false;
+  };
+
+  // mifareKeys is a sorted std::set, so FFFFFFFFFFFF would otherwise be tried
+  // last. Always check the factory default first when present (or priority).
+  static const byte kFactoryKey[kClassicKeySize] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (mifareKeys.count("FFFFFFFFFFFF")) {
+    if (tryPriority(kFactoryKey)) return true;
+    if (cardGone) return false;
+  }
+  if (prio1) {
+    if (tryPriority(prio1)) return true;
+    if (cardGone) return false;
+  }
+  if (prio2) {
+    if (tryPriority(prio2)) return true;
+    if (cardGone) return false;
+  }
+
+  byte keyBytes[kClassicKeySize];
+  for (const auto& hexKey : mifareKeys) {
+    if (!hexKeyToBytes(hexKey, keyBytes)) continue;
+    if (alreadyTried(keyBytes)) continue;
+    if (tryAuthenticateKey(keyType, firstBlock, keyBytes, expectedUid, cardAlreadySelected, cardGone)) {
+      memcpy(outKey, keyBytes, kClassicKeySize);
+      return true;
+    }
+    if (cardGone) return false;
   }
   return false;
+}
+
+bool authenticateSectorWithDictionary(uint8_t firstBlock, byte outKey[kClassicKeySize]) {
+  bool alreadySelected = false;
+  bool cardGone = false;
+  const String expectedUid = uidToString();
+  return authenticateSectorWithKeyType(MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A, firstBlock,
+                                       expectedUid, outKey, alreadySelected, cardGone);
+}
+
+// Cleanly ends a Crypto1 session: sends HLTA first (encrypted if Crypto1 is
+// active) so the PICC enters HALT cleanly, then clears PCD MFCrypto1On.
+void haltAndStopCrypto() {
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
+
+// Clean Gen1a Chinese Magic backdoor (0x40 7-bit -> 0x0A, 0x43 8-bit -> 0x0A).
+// Avoids MFRC522_I2C::MIFARE_OpenUidBackdoor(), whose pinned upstream code
+// passes an uninitialized `received` length and invalid `validBits = 8`.
+bool openGen1aBackdoor() {
+  haltAndStopCrypto();
+  byte response[32] = {};
+
+  byte cmd = 0x40;
+  byte validBits = 7;
+  byte received = sizeof(response);
+  byte status = rfid.PCD_TransceiveData(&cmd, 1, response, &received, &validBits, 0, false);
+  if (status != MFRC522_I2C::STATUS_OK || received != 1 || validBits != 4 || response[0] != 0x0A) {
+    return false;
+  }
+
+  cmd = 0x43;
+  validBits = 0;  // 0 = all 8 bits valid in BitFramingReg[2:0]
+  received = sizeof(response);
+  status = rfid.PCD_TransceiveData(&cmd, 1, response, &received, &validBits, 0, false);
+  return status == MFRC522_I2C::STATUS_OK && received == 1 && validBits == 4 && response[0] == 0x0A;
 }
 
 String scanI2cBus() {
@@ -969,24 +1100,37 @@ bool hasRfid2OnBus() {
 // cards in BOTH the IDLE and HALT states, so an explicit read/write right after a
 // preview poll reliably re-selects the same held card instead of reporting "no
 // card found".
-bool wakeAndSelectCard() {
+bool wakeAndSelectCard(uint8_t maxAttempts) {
   if (!rfidReady) return false;
-  // Retry a few times: right after the preview poll's PICC_HaltA(), the first
-  // WUPA/Select can transiently fail before the PICC is ready. Without this the
-  // correct key (e.g. default FF) may be skipped on a sector and the whole read
-  // can fail intermittently even though the card is present and readable.
-  for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+  rfid.PCD_StopCrypto1();
+  for (uint8_t attempt = 0; attempt < maxAttempts; ++attempt) {
     byte atqa[2] = {};
     byte atqaSize = sizeof(atqa);
     const byte wake = rfid.PICC_WakeupA(atqa, &atqaSize);
-    if ((wake == MFRC522_I2C::STATUS_OK || wake == MFRC522_I2C::STATUS_COLLISION) &&
-        rfid.PICC_Select(&rfid.uid) == MFRC522_I2C::STATUS_OK) {
-      return true;
+    if (wake == MFRC522_I2C::STATUS_OK || wake == MFRC522_I2C::STATUS_COLLISION) {
+      MFRC522_I2C::Uid candidate = {};
+      if (rfid.PICC_Select(&candidate) == MFRC522_I2C::STATUS_OK && candidate.size >= 4) {
+        rfid.uid = candidate;
+        lastAtqa[0] = atqa[0];
+        lastAtqa[1] = atqa[1];
+        return true;
+      }
+      // Only halt if a card actually answered WUPA; avoids a wasted 25 ms
+      // HLTA timeout on every empty-antenna poll.
+      rfid.PICC_HaltA();
     }
-    rfid.PICC_HaltA();
-    delay(5);
+    if (attempt + 1 < maxAttempts) delay(5);
   }
   return false;
+}
+
+bool wakeAndSelectExpectedCard(const String& expectedUid) {
+  if (!wakeAndSelectCard(3)) return false;
+  if (expectedUid.length() && uidToString() != expectedUid) {
+    haltAndStopCrypto();
+    return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,11 +1179,15 @@ bool saveSlotToSd(uint8_t slot) {
   f.printf("v %u\n", dump.version);
   f.printf("uid %s\n", dump.sourceUid.c_str());
   f.printf("uidsize %u\n", dump.sourceUidSize);
+  f.printf("sak %02X\n", dump.sourceSak);
   f.printf("type %s\n", dump.sourceType.c_str());
   f.printf("counts %u %u %u\n", dump.blocksRead, dump.sectorsRead, dump.sectorsFailed);
   for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
     if (dump.keyKnown[sector]) {
       f.printf("key %u %s\n", sector, bytesToHex(dump.keyA[sector], kClassicKeySize).c_str());
+    }
+    if (dump.keyBKnown[sector]) {
+      f.printf("keyb %u %s\n", sector, bytesToHex(dump.keyB[sector], kClassicKeySize).c_str());
     }
   }
   for (uint8_t block = 0; block < kClassic1kBlocks; ++block) {
@@ -1080,6 +1228,9 @@ bool loadSlotFromSd(uint8_t slot) {
       dump.sourceUid = rest;
     } else if (tag == "uidsize") {
       dump.sourceUidSize = (uint8_t)rest.toInt();
+    } else if (tag == "sak") {
+      byte sakByte = 0;
+      if (parseHexBytes(rest, &sakByte, 1)) dump.sourceSak = sakByte;
     } else if (tag == "type") {
       dump.sourceType = rest;
     } else if (tag == "counts") {
@@ -1095,6 +1246,15 @@ bool loadSlotFromSd(uint8_t slot) {
         const String hex = rest.substring(sp2 + 1);
         if (sector >= 0 && sector < kClassic1kSectors && parseHexBytes(hex, dump.keyA[sector], kClassicKeySize)) {
           dump.keyKnown[sector] = true;
+        }
+      }
+    } else if (tag == "keyb") {
+      const int sp2 = rest.indexOf(' ');
+      if (sp2 > 0) {
+        const int sector = rest.substring(0, sp2).toInt();
+        const String hex = rest.substring(sp2 + 1);
+        if (sector >= 0 && sector < kClassic1kSectors && parseHexBytes(hex, dump.keyB[sector], kClassicKeySize)) {
+          dump.keyBKnown[sector] = true;
         }
       }
     } else if (tag == "blk") {
@@ -1123,6 +1283,9 @@ bool loadSlotFromSd(uint8_t slot) {
   }
   dump.sectorsRead = sr;
   dump.sectorsFailed = sf;
+  if (dump.sourceUidSize == 0) {
+    dump.sourceUidSize = rfidInferUidSizeFromString(dump.sourceUid.c_str());
+  }
   dump.valid = dump.blocksRead > 0;
   storedDumps[slot] = dump;
   if (dump.valid && dump.version >= nextDumpVersion) {
@@ -1152,28 +1315,22 @@ bool saveKeysToSd() {
 
 // Loads keys from SD into mifareKeys. Skips blank lines and comments (//),
 // validates every line, auto-deduplicates via std::set. Never clears existing
-// in-memory defaults — only adds what the file has on top.
+// in-memory defaults — only adds what the file has on top. Oversized input is
+// bounded, not rejected: keys read before the byte or count limit are kept, so a
+// large dictionary still contributes its leading keys instead of none.
 bool loadKeysFromSd() {
   if (!sdReady || !SD.exists(kKeyFilePath)) return false;
   File f = SD.open(kKeyFilePath, FILE_READ);
   if (!f) return false;
-  if (!rfidPersistFileAllowed(f.size(), RFID_MAX_KEY_FILE_BYTES)) {
-    f.close();
-    return false;
-  }
-  while (f.available()) {
+  size_t bytesRead = 0;
+  while (f.available() && rfidPersistFileAllowed(bytesRead, RFID_MAX_KEY_FILE_BYTES)) {
     String line = f.readStringUntil('\n');
-    if (!rfidPersistLineAllowed(line.length())) {
-      f.close();
-      return false;
-    }
+    bytesRead += line.length() + 1;
+    if (!rfidPersistLineAllowed(line.length())) continue;
     line.trim();
     if (line.length() == 0 || line.startsWith("//")) continue;
     line.toUpperCase();
-    if (isValidHexKey(line) && !dictAddKey(line)) {
-      f.close();
-      return false;
-    }
+    if (isValidHexKey(line) && !dictAddKey(line)) break;  // dictionary full
   }
   f.close();
   return true;
@@ -1185,6 +1342,7 @@ void saveConfigToSd() {
   if (!f) return;
   f.printf("brightness %u\n", brightnessLevel);
   f.printf("sound %u\n", soundLevel);
+  f.printf("trailers %u\n", cloneWriteTrailers ? 1 : 0);
   f.close();
 }
 
@@ -1209,6 +1367,7 @@ void loadConfigFromSd() {
     const long v = line.substring(sp + 1).toInt();
     if (tag == "brightness") brightnessLevel = (uint8_t)constrain(v, 0, kBrightnessLevels - 1);
     else if (tag == "sound") soundLevel = (uint8_t)constrain(v, 0, kSoundMax);
+    else if (tag == "trailers") cloneWriteTrailers = (v != 0);
   }
   f.close();
 }
@@ -1254,7 +1413,10 @@ void emitStatus(const char* reason) {
   printJsonString(reason);
   Serial.print(",\"rfid_ready\":");
   Serial.print(rfidReady ? "true" : "false");
-  Serial.print(",\"rfid_addr\":\"0x28\",\"sda\":");
+  Serial.print(",\"rfid_addr\":\"0x28\",\"rfid_ver\":\"0x");
+  if (lastRfidVersionReg < 0x10) Serial.print('0');
+  Serial.print(lastRfidVersionReg, HEX);
+  Serial.print("\",\"sda\":");
   Serial.print(kGroveSda);
   Serial.print(",\"scl\":");
   Serial.print(kGroveScl);
@@ -1351,10 +1513,20 @@ void emitMessage(const char* event, const String& message) {
 }
 
 void refreshRfidStatus() {
+  Wire.setTimeOut(50);
   lastI2cScan = scanI2cBus();
   rfidReady = hasRfid2OnBus();
+  lastRfidVersionReg = 0;
   if (rfidReady) {
+    // Guard against stuck-high I2C reads (0xFF), which would spin forever in
+    // MFRC522_I2C::PCD_Reset() waiting for CommandReg bit 4 to clear.
+    const byte cmdBefore = rfid.PCD_ReadRegister(MFRC522_I2C::CommandReg);
+    if (cmdBefore == 0xFF) {
+      rfidReady = false;
+      return;
+    }
     rfid.PCD_Init();
+    lastRfidVersionReg = rfid.PCD_ReadRegister(MFRC522_I2C::VersionReg);
   }
 }
 
@@ -1441,9 +1613,40 @@ void emitStoredDump(uint8_t slot) {
   Serial.print(dump.version);
   Serial.print(",\"source_uid\":");
   printJsonString(dump.sourceUid);
-  Serial.print(",\"source_type\":");
+  Serial.print(",\"uid_size\":");
+  Serial.print(dump.sourceUidSize);
+  Serial.print(",\"sak\":\"0x");
+  if (dump.sourceSak < 0x10) Serial.print('0');
+  Serial.print(dump.sourceSak, HEX);
+  Serial.print("\",\"source_type\":");
   printJsonString(dump.sourceType);
-  Serial.print(",\"blocks\":[");
+  Serial.print(",\"sectors_read\":");
+  Serial.print(dump.sectorsRead);
+  Serial.print(",\"sectors_failed\":");
+  Serial.print(dump.sectorsFailed);
+  Serial.print(",\"keys_a\":{");
+  bool firstKey = true;
+  for (uint8_t s = 0; s < kClassic1kSectors; ++s) {
+    if (!dump.keyKnown[s]) continue;
+    if (!firstKey) Serial.print(',');
+    firstKey = false;
+    Serial.print('"');
+    Serial.print(s);
+    Serial.print("\":");
+    printJsonString(bytesToHex(dump.keyA[s], kClassicKeySize));
+  }
+  Serial.print("},\"keys_b\":{");
+  firstKey = true;
+  for (uint8_t s = 0; s < kClassic1kSectors; ++s) {
+    if (!dump.keyBKnown[s]) continue;
+    if (!firstKey) Serial.print(',');
+    firstKey = false;
+    Serial.print('"');
+    Serial.print(s);
+    Serial.print("\":");
+    printJsonString(bytesToHex(dump.keyB[s], kClassicKeySize));
+  }
+  Serial.print("},\"blocks\":[");
   bool first = true;
   for (uint8_t block = 0; block < kClassic1kBlocks; ++block) {
     if (!dump.readable[block]) continue;
@@ -1494,30 +1697,126 @@ void emitBlockError(const char* operation, uint8_t sector, uint8_t block, byte s
   Serial.println('}');
 }
 
+struct SectorKeyCache {
+  bool hasKeyA = false;
+  byte keyA[kClassicKeySize] = {};
+  bool hasKeyB = false;
+  byte keyB[kClassicKeySize] = {};
+};
+
+byte writeAndVerifyClassicBlock(uint8_t block, const byte data[kClassicBlockSize]) {
+  const byte writeStatus = rfid.MIFARE_Write(block, const_cast<byte*>(data), kClassicBlockSize);
+  if (writeStatus != MFRC522_I2C::STATUS_OK) return writeStatus;
+  byte verifyBuf[18] = {};
+  byte verifyLen = sizeof(verifyBuf);
+  const byte readStatus = rfid.MIFARE_Read(block, verifyBuf, &verifyLen);
+  if (readStatus != MFRC522_I2C::STATUS_OK || verifyLen != 18) return MFRC522_I2C::STATUS_ERROR;
+  return memcmp(verifyBuf, data, kClassicBlockSize) == 0 ? MFRC522_I2C::STATUS_OK : MFRC522_I2C::STATUS_ERROR;
+}
+
+// Authenticates a destination sector for writing: tries Key A first, then Key B
+// if Key A fails. Prioritizes FFFFFFFFFFFF, last working key, and stored slot key.
+bool authenticateDestSector(uint8_t sector, const String& expectedUid, const StoredDump& dump,
+                            bool& cardAlreadySelected, bool& cardGone, SectorKeyCache& cache,
+                            byte& outKeyType, byte outKey[kClassicKeySize]) {
+  const uint8_t firstBlock = sector * 4;
+  const byte* prioA1 = cache.hasKeyA ? cache.keyA : nullptr;
+  const byte* prioA2 = dump.keyKnown[sector] ? dump.keyA[sector] : nullptr;
+  if (authenticateSectorWithKeyType(MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A, firstBlock,
+                                    expectedUid, outKey, cardAlreadySelected, cardGone, prioA1, prioA2)) {
+    memcpy(cache.keyA, outKey, kClassicKeySize);
+    cache.hasKeyA = true;
+    outKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+    return true;
+  }
+  if (cardGone) return false;
+
+  const byte* prioB1 = cache.hasKeyB ? cache.keyB : nullptr;
+  const byte* prioB2 = dump.keyBKnown[sector] ? dump.keyB[sector] : nullptr;
+  if (authenticateSectorWithKeyType(MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B, firstBlock,
+                                    expectedUid, outKey, cardAlreadySelected, cardGone, prioB1, prioB2)) {
+    memcpy(cache.keyB, outKey, kClassicKeySize);
+    cache.hasKeyB = true;
+    outKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B;
+    return true;
+  }
+  return false;
+}
+
+// Writes one block in an authenticated sector; if Key A receives a NACK (common
+// when access bits make Key A read-only), switches to Key B and retries once.
+// On any error, recovers the Crypto1 session so remaining blocks in the sector
+// can still be attempted.
+byte writeBlockWithKeyBFallback(uint8_t sector, uint8_t block, const byte data[kClassicBlockSize],
+                                const String& expectedUid, const StoredDump& dump,
+                                bool verifyReadback, SectorKeyCache& cache,
+                                byte& activeKeyType, byte activeKey[kClassicKeySize], bool& cardGone) {
+  auto doWrite = [&]() -> byte {
+    return verifyReadback
+               ? writeAndVerifyClassicBlock(block, data)
+               : rfid.MIFARE_Write(block, const_cast<byte*>(data), kClassicBlockSize);
+  };
+
+  byte status = doWrite();
+  if (status == MFRC522_I2C::STATUS_OK) return status;
+
+  const uint8_t firstBlock = sector * 4;
+  // A NACK or failed write terminates the PICC's Crypto1 session; always clean up.
+  haltAndStopCrypto();
+
+  if (status == MFRC522_I2C::STATUS_MIFARE_NACK &&
+      activeKeyType == MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A) {
+    bool alreadySelected = false;
+    byte keyB[kClassicKeySize] = {};
+    const byte* prioB1 = cache.hasKeyB ? cache.keyB : nullptr;
+    const byte* prioB2 = dump.keyBKnown[sector] ? dump.keyB[sector] : nullptr;
+    if (authenticateSectorWithKeyType(MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B, firstBlock,
+                                      expectedUid, keyB, alreadySelected, cardGone, prioB1, prioB2)) {
+      memcpy(cache.keyB, keyB, kClassicKeySize);
+      cache.hasKeyB = true;
+      activeKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B;
+      memcpy(activeKey, keyB, kClassicKeySize);
+      status = doWrite();
+      if (status == MFRC522_I2C::STATUS_OK) return status;
+      haltAndStopCrypto();
+    }
+  }
+
+  // Re-establish the authenticated session for any remaining blocks in this sector.
+  if (!cardGone) {
+    bool alreadySelected = false;
+    tryAuthenticateKey(activeKeyType, firstBlock, activeKey, expectedUid, alreadySelected, cardGone);
+  }
+  return status;
+}
+
 void storeSelectedClassic1k(uint8_t slot) {
-  const uint8_t piccType = rfid.PICC_GetType(rfid.uid.sak);
+  const uint8_t sak = rfid.uid.sak;
+  const uint8_t piccType = rfid.PICC_GetType(sak);
   const String typeName = rfid.PICC_GetTypeName(piccType);
   const String sourceUid = uidToString();
-  if (piccType != MFRC522_I2C::PICC_TYPE_MIFARE_1K) {
-    emitMessage("error", "store supports MIFARE Classic 1K only; detected " + typeName);
+  const uint8_t uidSize = rfid.uid.size;
+  if (!rfidIsClassic1kCompatibleSak(sak) || (uidSize != 4 && uidSize != 7)) {
+    emitMessage("error", "store supports MIFARE Classic 1K only; detected " + typeName +
+                             " (SAK=0x" + String(sak, HEX) + ", uid=" + String(uidSize) + "B)");
     drawLines("Store unsupported", "Need MIFARE 1K", "Detected:", typeName);
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+    haltAndStopCrypto();
     return;
   }
 
   StoredDump nextDump;
   nextDump.version = nextDumpVersion++;
   nextDump.sourceUid = sourceUid;
-  nextDump.sourceType = typeName;
+  nextDump.sourceType = (piccType == MFRC522_I2C::PICC_TYPE_MIFARE_1K) ? typeName : String("MIFARE 1KB (SAK 0x") + String(sak, HEX) + ")";
   nextDump.storedAtMs = millis();
-  nextDump.sourceUidSize = rfid.uid.size;
+  nextDump.sourceUidSize = uidSize;
+  nextDump.sourceSak = sak;
 
   // Show a live progress screen while reading — reading 16 sectors takes a few
   // seconds; without feedback the device looks frozen.
   auto drawReadProgress = [&](uint8_t sector) {
     auto& d = M5.Display;
-    const int W = d.width(), H = d.height();
+    const int W = d.width();
     d.fillScreen(kColBg);
     resultScreenActive = true;
     d.fillRect(0, 0, W, 16, kColRead);
@@ -1540,17 +1839,45 @@ void storeSelectedClassic1k(uint8_t slot) {
     M5Cardputer.update();  // keep keyboard responsive during long read
   };
 
+  bool cardAlreadySelected = true;
+  bool hasLastKeyA = false;
+  byte lastKeyA[kClassicKeySize] = {};
+  bool hasLastKeyB = false;
+  byte lastKeyB[kClassicKeySize] = {};
+
   for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
     drawReadProgress(sector);
     const uint8_t firstBlock = sector * 4;
-    byte sectorKey[kClassicKeySize];
-    if (!authenticateSectorWithDictionary(firstBlock, sectorKey)) {
+    byte sectorKey[kClassicKeySize] = {};
+    byte usedKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+    bool cardGone = false;
+
+    bool authed = authenticateSectorWithKeyType(
+        MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A, firstBlock, sourceUid, sectorKey,
+        cardAlreadySelected, cardGone, hasLastKeyA ? lastKeyA : nullptr);
+    if (authed) {
+      memcpy(nextDump.keyA[sector], sectorKey, kClassicKeySize);
+      nextDump.keyKnown[sector] = true;
+      memcpy(lastKeyA, sectorKey, kClassicKeySize);
+      hasLastKeyA = true;
+    } else if (!cardGone) {
+      authed = authenticateSectorWithKeyType(
+          MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B, firstBlock, sourceUid, sectorKey,
+          cardAlreadySelected, cardGone, hasLastKeyB ? lastKeyB : nullptr);
+      if (authed) {
+        usedKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B;
+        memcpy(nextDump.keyB[sector], sectorKey, kClassicKeySize);
+        nextDump.keyBKnown[sector] = true;
+        memcpy(lastKeyB, sectorKey, kClassicKeySize);
+        hasLastKeyB = true;
+      }
+    }
+
+    if (!authed) {
       nextDump.sectorsFailed++;
       emitBlockError("auth_read", sector, firstBlock, MFRC522_I2C::STATUS_ERROR);
       continue;
     }
-    memcpy(nextDump.keyA[sector], sectorKey, kClassicKeySize);
-    nextDump.keyKnown[sector] = true;
 
     bool sectorHadRead = false;
     // Read all four blocks including the sector trailer (offset 3) so writes and
@@ -1559,31 +1886,71 @@ void storeSelectedClassic1k(uint8_t slot) {
       const uint8_t block = firstBlock + offset;
       byte buffer[18] = {};
       byte byteCount = sizeof(buffer);
-      byte status = rfid.MIFARE_Read(block, buffer, &byteCount);
-      if (status == MFRC522_I2C::STATUS_OK) {
+      const byte status = rfid.MIFARE_Read(block, buffer, &byteCount);
+      if (status == MFRC522_I2C::STATUS_OK && byteCount == 18) {
         memcpy(nextDump.data[block], buffer, kClassicBlockSize);
         nextDump.readable[block] = true;
         nextDump.blocksRead++;
         sectorHadRead = true;
       } else {
-        emitBlockError("read", sector, block, status);
+        emitBlockError("read", sector, block, status == MFRC522_I2C::STATUS_OK ? MFRC522_I2C::STATUS_ERROR : status);
+        // A NACK on one block terminates Crypto1 on the PICC; re-auth before
+        // attempting remaining blocks in this sector.
+        haltAndStopCrypto();
+        if (offset + 1 < 4) {
+          bool dummySelected = false;
+          if (!tryAuthenticateKey(usedKeyType, firstBlock, sectorKey, sourceUid, dummySelected, cardGone)) {
+            break;
+          }
+        }
       }
     }
+    haltAndStopCrypto();
+
+    // Recover Key B for trailer reconstruction when Key A was used to read:
+    // either verbatim from a Key-B-readable trailer, or by testing Key B auth.
+    const uint8_t trailerBlock = firstBlock + 3;
+    if (nextDump.readable[trailerBlock]) {
+      const byte* trl = nextDump.data[trailerBlock];
+      if (rfidTrailerKeyBReadable(trl[6], trl[7], trl[8])) {
+        memcpy(nextDump.keyB[sector], &trl[10], kClassicKeySize);
+        nextDump.keyBKnown[sector] = true;
+      } else if (!nextDump.keyBKnown[sector] && !cardGone) {
+        byte foundKeyB[kClassicKeySize] = {};
+        bool dummySelected = false;
+        if (authenticateSectorWithKeyType(
+                MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_B, firstBlock, sourceUid, foundKeyB,
+                dummySelected, cardGone, nextDump.keyKnown[sector] ? nextDump.keyA[sector] : nullptr,
+                hasLastKeyB ? lastKeyB : nullptr)) {
+          memcpy(nextDump.keyB[sector], foundKeyB, kClassicKeySize);
+          nextDump.keyBKnown[sector] = true;
+          memcpy(lastKeyB, foundKeyB, kClassicKeySize);
+          hasLastKeyB = true;
+          haltAndStopCrypto();
+        }
+      }
+    }
+
     if (sectorHadRead) {
       nextDump.sectorsRead++;
+    } else {
+      nextDump.sectorsFailed++;
     }
-    rfid.PCD_StopCrypto1();
   }
 
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
+  haltAndStopCrypto();
 
   nextDump.valid = nextDump.blocksRead > 0;
-  storedDumps[slot] = nextDump;
-  writeDone = false;
-  const bool saved = nextDump.valid && saveSlotToSd(slot);
-  emitStoredSummary("store", slot, storedDumps[slot], storedDumps[slot].valid ? "ok" : "no_blocks_read");
-  if (storedDumps[slot].valid) {
+  bool saved = false;
+  if (nextDump.valid) {
+    storedDumps[slot] = nextDump;
+    writeDone = false;
+    saved = saveSlotToSd(slot);
+  }
+  lastAutoTriggeredUid = sourceUid;
+  emitStoredSummary("store", slot, nextDump.valid ? storedDumps[slot] : nextDump,
+                    nextDump.valid ? "ok" : "no_blocks_read");
+  if (nextDump.valid) {
     drawLines("Read saved",
               slotTitle(slot) + "  " + storedDumps[slot].sourceUid,
               String(storedDumps[slot].blocksRead) + " blocks  " + String(storedDumps[slot].sectorsRead) + "/16 sectors",
@@ -1607,27 +1974,29 @@ void writeStoredDumpToSelectedClassic1k(uint8_t slot) {
     return;
   }
 
-  const uint8_t piccType = rfid.PICC_GetType(rfid.uid.sak);
+  const uint8_t sak = rfid.uid.sak;
+  const uint8_t piccType = rfid.PICC_GetType(sak);
   const String typeName = rfid.PICC_GetTypeName(piccType);
   const String destUid = uidToString();
-  if (piccType != MFRC522_I2C::PICC_TYPE_MIFARE_1K) {
+  if (!rfidIsClassic1kCompatibleSak(sak)) {
     emitMessage("error", "write supports MIFARE Classic 1K only; detected " + typeName);
     drawLines("Write unsupported", "Need MIFARE 1K", "Detected:", typeName);
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+    haltAndStopCrypto();
     return;
   }
 
   if (destUid == dump.sourceUid) {
     emitMessage("error", "destination UID matches stored source UID; refusing to overwrite the source card");
     drawLines("Write blocked", "Destination matches", "stored source UID");
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+    haltAndStopCrypto();
     return;
   }
 
   uint8_t blocksWritten = 0;
   uint8_t writeFailures = 0;
+  bool cardAlreadySelected = true;
+  SectorKeyCache keyCache;
+
   for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
     // Live progress
     {
@@ -1649,21 +2018,23 @@ void writeStoredDumpToSelectedClassic1k(uint8_t slot) {
       M5Cardputer.update();
     }
     const uint8_t firstBlock = sector * 4;
-    bool hasWork = false;
+    uint8_t sectorWorkBlocks = 0;
     for (uint8_t offset = 0; offset < 3; ++offset) {
       const uint8_t block = firstBlock + offset;
       if (dump.readable[block] && isCopyableClassicDataBlock(block)) {
-        hasWork = true;
-        break;
+        sectorWorkBlocks++;
       }
     }
-    if (!hasWork) continue;
+    if (sectorWorkBlocks == 0) continue;
 
     // Authenticate the DESTINATION sector with the key dictionary (its current
-    // key, not the source's), so non-default destination cards can be written.
-    byte sectorKey[kClassicKeySize];
-    if (!authenticateSectorWithDictionary(firstBlock, sectorKey)) {
-      writeFailures += 3;
+    // key, not the source's), trying Key A then Key B if needed.
+    byte activeKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+    byte activeKey[kClassicKeySize] = {};
+    bool cardGone = false;
+    if (!authenticateDestSector(sector, destUid, dump, cardAlreadySelected, cardGone,
+                                keyCache, activeKeyType, activeKey)) {
+      writeFailures += sectorWorkBlocks;
       emitBlockError("auth_write", sector, firstBlock, MFRC522_I2C::STATUS_ERROR);
       continue;
     }
@@ -1671,23 +2042,32 @@ void writeStoredDumpToSelectedClassic1k(uint8_t slot) {
     for (uint8_t offset = 0; offset < 3; ++offset) {
       const uint8_t block = firstBlock + offset;
       if (!dump.readable[block] || !isCopyableClassicDataBlock(block)) continue;
-      byte status = rfid.MIFARE_Write(block, dump.data[block], kClassicBlockSize);
+      const byte status = writeBlockWithKeyBFallback(
+          sector, block, dump.data[block], destUid, dump, true,
+          keyCache, activeKeyType, activeKey, cardGone);
       if (status == MFRC522_I2C::STATUS_OK) {
         blocksWritten++;
       } else {
         writeFailures++;
         emitBlockError("write", sector, block, status);
+        if (cardGone) break;
       }
     }
-    rfid.PCD_StopCrypto1();
+    haltAndStopCrypto();
   }
 
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
+  haltAndStopCrypto();
+  lastAutoTriggeredUid = destUid;
 
   emitStoredSummary("write", slot, dump, writeFailures == 0 ? "ok" : "partial", blocksWritten, writeFailures);
   writeDone = blocksWritten > 0;
-  drawLines(writeDone ? "Write complete" : "Write failed", slotTitle(slot) + " v" + String(dump.version), "Written: " + String(blocksWritten), "Failures: " + String(writeFailures));
+  const char* writeTitle = "Write failed";
+  if (writeFailures == 0 && blocksWritten > 0) writeTitle = "Write complete";
+  else if (writeDone) writeTitle = "Write partial";
+  drawLines(writeTitle,
+            slotTitle(slot) + " v" + String(dump.version),
+            "Written: " + String(blocksWritten),
+            "Failures: " + String(writeFailures));
 }
 
 void writeStoredDumpToPresentClassic1k(uint8_t slot) {
@@ -1695,29 +2075,21 @@ void writeStoredDumpToPresentClassic1k(uint8_t slot) {
   writeStoredDumpToSelectedClassic1k(slot);
 }
 
-// Builds a writable sector trailer from a stored dump: known Key A (the read key,
-// since Key A always reads back as zeros), the source access bits verbatim, and
-// the source Key B if it was readable (else fall back to the known Key A).
-void buildTrailerForWrite(const StoredDump& dump, uint8_t sector, byte out[kClassicBlockSize]) {
+// Builds a validated writable sector trailer from a stored dump. Refuses
+// malformed access bits so a corrupt read/SD file can never brick a sector.
+bool buildTrailerForWrite(const StoredDump& dump, uint8_t sector, byte out[kClassicBlockSize]) {
   const uint8_t trailerBlock = sector * 4 + 3;
-  memcpy(&out[0], dump.keyA[sector], kClassicKeySize);          // Key A (bytes 0-5)
-  memcpy(&out[6], &dump.data[trailerBlock][6], 4);              // access bits + GPB (6-9)
-  bool keyBReadable = false;
-  for (uint8_t i = 10; i < 16; ++i) {
-    if (dump.data[trailerBlock][i] != 0x00) { keyBReadable = true; break; }
-  }
-  if (keyBReadable) {
-    memcpy(&out[10], &dump.data[trailerBlock][10], kClassicKeySize);  // Key B (10-15)
-  } else {
-    memcpy(&out[10], dump.keyA[sector], kClassicKeySize);            // fall back to Key A
-  }
+  return rfidBuildSafeTrailer(dump.data[trailerBlock], dump.keyA[sector], dump.keyKnown[sector],
+                              dump.keyB[sector], dump.keyBKnown[sector], out);
 }
 
-// Full clone of a stored dump onto the present (magic) card: data blocks, then
-// the UID/block 0 via the library's gen1a backdoor (exact 16-byte copy) with a
-// MIFARE_SetUid() fallback for gen2/CUID cards. Sector trailers are written only
-// when cloneWriteTrailers is enabled. Block-0 write only works on magic cards;
-// normal cards reject it (expected, reported as a failure).
+// Full clone of a stored dump onto the present (magic) card:
+//   1) Data blocks (verified by readback, Key A + Key B fallback)
+//   2) Block 0 / UID BEFORE sector trailers so Sector 0 stays writable:
+//      Try 1 — gen2/CUID direct authenticated write + re-select/readback verify
+//      Try 2 — gen1a backdoor (0x40/0x43) ONLY if gen2 failed and card present
+//   3) Sector trailers LAST (only when cloneWriteTrailers is enabled, with
+//      access-bit complement validation to prevent bricking sectors).
 void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   StoredDump& dump = storedDumps[slot];
   if (!dump.valid) {
@@ -1726,14 +2098,15 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
     return;
   }
 
-  const uint8_t piccType = rfid.PICC_GetType(rfid.uid.sak);
+  const uint8_t sak = rfid.uid.sak;
+  const uint8_t piccType = rfid.PICC_GetType(sak);
   const String typeName = rfid.PICC_GetTypeName(piccType);
   const String destUid = uidToString();
-  if (piccType != MFRC522_I2C::PICC_TYPE_MIFARE_1K) {
+  const uint8_t destUidSize = rfid.uid.size;
+  if (!rfidIsClassic1kCompatibleSak(sak)) {
     emitMessage("error", "clone supports MIFARE Classic 1K only; detected " + typeName);
     drawLines("Clone unsupported", "Need MIFARE 1K", "Detected:", typeName);
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+    haltAndStopCrypto();
     return;
   }
 
@@ -1742,11 +2115,12 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   uint8_t trailersWritten = 0;
   bool block0Written = false;
   bool magicGen1 = false;
+  bool blockWrittenOk[kClassic1kBlocks] = {};
+  bool cardAlreadySelected = true;
+  SectorKeyCache keyCache;
 
-  // 1) Data blocks (and optionally trailers), authenticating the destination
-  //    with the key dictionary so non-default magic cards still work.
+  // 1) Data blocks (no block 0, no trailers yet).
   for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
-    // Live progress
     {
       auto& d = M5.Display;
       const int W = d.width();
@@ -1762,107 +2136,210 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
       d.drawRect(pbX, pbY, pbW, 8, kColDim);
       d.fillRect(pbX+1, pbY+1, (pbW-2)*(sector+1)/kClassic1kSectors, 6, kColClone);
       d.setTextColor(kColDim, kColBg);
-      d.setCursor(4, 68); d.printf("Blocks: %u  UID: %s", (unsigned)blocksWritten, block0Written ? "done" : "pending");
+      d.setCursor(4, 68); d.printf("Blocks: %u  UID: pending", (unsigned)blocksWritten);
       M5Cardputer.update();
     }
     const uint8_t firstBlock = sector * 4;
-    bool hasWork = false;
+    uint8_t sectorWorkBlocks = 0;
     for (uint8_t offset = 0; offset < 3; ++offset) {
       const uint8_t block = firstBlock + offset;
-      if (block != 0 && dump.readable[block]) { hasWork = true; break; }
+      if (isCopyableClassicDataBlock(block) && dump.readable[block]) sectorWorkBlocks++;
     }
-    if (cloneWriteTrailers && dump.readable[firstBlock + 3] && dump.keyKnown[sector]) hasWork = true;
-    if (!hasWork) continue;
+    if (sectorWorkBlocks == 0) continue;
 
-    byte sectorKey[kClassicKeySize];
-    if (!authenticateSectorWithDictionary(firstBlock, sectorKey)) {
-      writeFailures += 3;
+    byte activeKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+    byte activeKey[kClassicKeySize] = {};
+    bool cardGone = false;
+    if (!authenticateDestSector(sector, destUid, dump, cardAlreadySelected, cardGone,
+                                keyCache, activeKeyType, activeKey)) {
+      writeFailures += sectorWorkBlocks;
       emitBlockError("auth_clone", sector, firstBlock, MFRC522_I2C::STATUS_ERROR);
       continue;
     }
 
     for (uint8_t offset = 0; offset < 3; ++offset) {
       const uint8_t block = firstBlock + offset;
-      if (block == 0 || !dump.readable[block]) continue;  // block 0 handled separately
-      const byte status = rfid.MIFARE_Write(block, dump.data[block], kClassicBlockSize);
+      if (!isCopyableClassicDataBlock(block) || !dump.readable[block]) continue;
+      const byte status = writeBlockWithKeyBFallback(
+          sector, block, dump.data[block], destUid, dump, true,
+          keyCache, activeKeyType, activeKey, cardGone);
       if (status == MFRC522_I2C::STATUS_OK) {
         blocksWritten++;
+        blockWrittenOk[block] = true;
       } else {
         writeFailures++;
         emitBlockError("clone", sector, block, status);
+        if (cardGone) break;
       }
     }
+    haltAndStopCrypto();
+  }
 
-    if (cloneWriteTrailers && dump.readable[firstBlock + 3] && dump.keyKnown[sector]) {
-      byte trailer[kClassicBlockSize];
-      buildTrailerForWrite(dump, sector, trailer);
-      const byte status = rfid.MIFARE_Write(firstBlock + 3, trailer, kClassicBlockSize);
+  // 2) UID / block 0 write BEFORE sector trailers (so Sector 0 stays writable
+  //    on Gen2/CUID cards). Always validate BCC/SAK/ATQA before writing block 0
+  //    to avoid permanently bricking a Gen2/CUID card.
+  String postUid = destUid;
+  auto readMatchesBlock0 = [&]() {
+    byte readBuf[18] = {};
+    byte readLen = sizeof(readBuf);
+    return rfid.MIFARE_Read(0, readBuf, &readLen) == MFRC522_I2C::STATUS_OK &&
+           readLen == 18 && memcmp(readBuf, dump.data[0], kClassicBlockSize) == 0;
+  };
+  auto verifyBlock0OnCard = [&]() -> bool {
+    if (!wakeAndSelectCard(3)) return false;
+    postUid = uidToString();
+    if (postUid != dump.sourceUid) {
+      haltAndStopCrypto();
+      return false;
+    }
+    bool verified = false;
+    bool alreadySel = true;
+    bool gone = false;
+    byte keyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+    byte key[kClassicKeySize] = {};
+    if (authenticateDestSector(0, postUid, dump, alreadySel, gone, keyCache, keyType, key) ||
+        (magicGen1 && openGen1aBackdoor())) {
+      verified = readMatchesBlock0();
+      haltAndStopCrypto();
+    }
+    return verified;
+  };
+
+  if (dump.readable[0]) {
+    haltAndStopCrypto();
+    const uint8_t srcUidLen = dump.sourceUidSize ? dump.sourceUidSize
+                                                 : rfidInferUidSizeFromString(dump.sourceUid.c_str());
+    if (destUidSize != 4 || !rfidBlock0ValidFor4ByteClone(dump.data[0], srcUidLen)) {
+      writeFailures++;
+      emitBlockError("clone_block0_invalid", 0, 0, MFRC522_I2C::STATUS_INVALID);
+      emitMessage("error", "block 0 safety guard: need 4-byte UID with valid BCC/SAK/ATQA (src=" +
+                               String(srcUidLen) + "B, dest=" + String(destUidSize) + "B)");
+    } else {
+      bool cardGoneDuringGen2 = false;
+
+      // Attempt 1: gen2/CUID — direct authenticated write (safe for all cards).
+      {
+        bool alreadySel = false;
+        byte keyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+        byte key[kClassicKeySize] = {};
+        if (authenticateDestSector(0, destUid, dump, alreadySel, cardGoneDuringGen2,
+                                   keyCache, keyType, key)) {
+          const byte wrStatus = writeBlockWithKeyBFallback(
+              0, 0, dump.data[0], destUid, dump, false,
+              keyCache, keyType, key, cardGoneDuringGen2);
+          haltAndStopCrypto();
+          if (wrStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
+            block0Written = true;
+            blocksWritten++;
+          }
+        }
+      }
+
+      // Attempt 2: gen1a backdoor — ONLY when gen2 did not succeed and card is
+      // still present (avoids sending 0x40/0x43 to a lifted or working CUID card).
+      if (!block0Written && !cardGoneDuringGen2 && wakeAndSelectCard(1)) {
+        if (openGen1aBackdoor()) {
+          const byte wrStatus = rfid.MIFARE_Write((byte)0, dump.data[0], kClassicBlockSize);
+          if (wrStatus == MFRC522_I2C::STATUS_OK) {
+            magicGen1 = true;
+            // While Gen1a backdoor is open, retry any data blocks that failed
+            // normal auth in Step 1 (e.g. reused Gen1a card with unknown keys).
+            if (writeFailures > 0) {
+              for (uint8_t blk = 1; blk < kClassic1kBlocks; ++blk) {
+                if (!isCopyableClassicDataBlock(blk) || !dump.readable[blk] || blockWrittenOk[blk]) continue;
+                if (rfid.MIFARE_Write(blk, dump.data[blk], kClassicBlockSize) == MFRC522_I2C::STATUS_OK) {
+                  blockWrittenOk[blk] = true;
+                  blocksWritten++;
+                  if (writeFailures > 0) writeFailures--;
+                }
+              }
+            }
+          }
+          haltAndStopCrypto();
+          if (wrStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
+            block0Written = true;
+            blocksWritten++;
+          } else {
+            magicGen1 = false;
+          }
+        }
+      }
+
+      if (!block0Written) {
+        writeFailures++;
+        emitBlockError("clone_block0", 0, 0, MFRC522_I2C::STATUS_ERROR);
+      }
+    }
+  }
+
+  // 3) Sector trailers LAST (only when explicitly enabled). Uses activeUid so
+  //    Crypto1 matches the updated UID if block 0 changed above.
+  const String activeUid = block0Written ? postUid : destUid;
+  if (cloneWriteTrailers) {
+    bool trailerAlreadySelected = false;
+    for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
+      const uint8_t trailerBlock = sector * 4 + 3;
+      if (!dump.readable[trailerBlock] || (!dump.keyKnown[sector] && !dump.keyBKnown[sector])) {
+        continue;
+      }
+      byte trailer[kClassicBlockSize] = {};
+      if (!buildTrailerForWrite(dump, sector, trailer)) {
+        writeFailures++;
+        emitBlockError("clone_trailer_invalid", sector, trailerBlock, MFRC522_I2C::STATUS_INVALID);
+        continue;
+      }
+      byte keyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+      byte key[kClassicKeySize] = {};
+      bool cardGone = false;
+      if (!authenticateDestSector(sector, activeUid, dump, trailerAlreadySelected, cardGone,
+                                  keyCache, keyType, key)) {
+        writeFailures++;
+        emitBlockError("auth_clone_trailer", sector, trailerBlock, MFRC522_I2C::STATUS_ERROR);
+        continue;
+      }
+      const byte status = writeBlockWithKeyBFallback(
+          sector, trailerBlock, trailer, activeUid, dump, false,
+          keyCache, keyType, key, cardGone);
       if (status == MFRC522_I2C::STATUS_OK) {
         trailersWritten++;
       } else {
         writeFailures++;
-        emitBlockError("clone_trailer", sector, firstBlock + 3, status);
+        emitBlockError("clone_trailer", sector, trailerBlock, status);
       }
-    }
-    rfid.PCD_StopCrypto1();
-  }
-
-  // 2) UID / block 0 write — two attempts in this order:
-  //
-  // Try 1 — gen2/CUID direct write FIRST: authenticate with the dictionary
-  //   key, then MIFARE_Write(block=0). CUID/gen2 cards accept this without
-  //   any backdoor sequence. Critically, we try this BEFORE gen1a so we never
-  //   send the 0x40 magic byte to a CUID card — some CUID cards enter a
-  //   confused/bricked state when they receive the gen1a sequence.
-  //
-  // Try 2 — gen1a backdoor: halt → raw 0x40 (7-bit) + 0x43 → direct-write
-  //   mode → MIFARE_Write(block=0). Only works on actual gen1a magic cards.
-  //   Tried second so CUID cards are never exposed to the magic bytes.
-  //
-  // DO NOT use MIFARE_SetUid() — it calls MIFARE_OpenUidBackdoor() internally
-  // making it gen1a-only, and will confuse/brick CUID cards.
-  if (dump.readable[0]) {
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
-
-    // Attempt 1: gen2/CUID — direct authenticated write (safe for all card types)
-    {
-      byte sectorKey[kClassicKeySize];
-      if (wakeAndSelectCard() && authenticateSectorWithDictionary(0, sectorKey)) {
-        block0Written = rfid.MIFARE_Write((byte)0, dump.data[0], kClassicBlockSize) == MFRC522_I2C::STATUS_OK;
-        if (block0Written) blocksWritten++;
-        rfid.PCD_StopCrypto1();
-      }
-    }
-
-    // Attempt 2: gen1a backdoor (only if gen2 failed — avoids confusing CUID cards)
-    if (!block0Written) {
-      rfid.PCD_StopCrypto1();
-      if (wakeAndSelectCard() && rfid.MIFARE_OpenUidBackdoor(false)) {
-        magicGen1 = true;
-        block0Written = rfid.MIFARE_Write((byte)0, dump.data[0], kClassicBlockSize) == MFRC522_I2C::STATUS_OK;
-        if (block0Written) blocksWritten++;
-      }
-    }
-
-    if (!block0Written) {
-      writeFailures++;
-      emitBlockError("clone_block0", 0, 0, MFRC522_I2C::STATUS_ERROR);
+      haltAndStopCrypto();
     }
   }
 
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
+  haltAndStopCrypto();
+
+  // Keep lastCard / auto-trigger synchronized with the post-clone UID so the
+  // 50 ms preview poll does not immediately treat the cloned card as a brand-new
+  // card and overwrite the result screen.
+  lastCard.valid = true;
+  lastCard.uid = activeUid;
+  lastCard.seenAtMs = millis();
+  lastAutoTriggeredUid = activeUid;
+
+  const char* magicType = "none";
+  if (block0Written) magicType = magicGen1 ? "gen1a" : "gen2";
 
   emitEventPrefix("clone");
   Serial.print(",\"result\":");
-  printJsonString(writeFailures == 0 ? "ok" : "partial");
+  printJsonString((block0Written && writeFailures == 0) ? "ok" : "partial");
   Serial.print(",\"slot\":");
   Serial.print(slot + 1);
   Serial.print(",\"version\":");
   Serial.print(dump.version);
+  Serial.print(",\"source_uid\":");
+  printJsonString(dump.sourceUid);
   Serial.print(",\"dest_uid\":");
   printJsonString(destUid);
+  Serial.print(",\"post_uid\":");
+  printJsonString(activeUid);
+  Serial.print(",\"uid_verified\":");
+  Serial.print(block0Written ? "true" : "false");
+  Serial.print(",\"magic_type\":");
+  printJsonString(magicType);
   Serial.print(",\"magic_gen1\":");
   Serial.print(magicGen1 ? "true" : "false");
   Serial.print(",\"block0_written\":");
@@ -1876,9 +2353,15 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   Serial.println('}');
   Serial.flush();
 
-  writeDone = blocksWritten > 0;
-  drawLines(block0Written ? "Clone complete" : "Clone partial",
-            "UID " + String(block0Written ? (magicGen1 ? "copied" : "UID+BCC only") : "kept") + (magicGen1 ? " (gen1)" : ""),
+  writeDone = blocksWritten > 0 || block0Written;
+  const char* title = "Clone failed";
+  if (block0Written && writeFailures == 0) title = "Clone complete";
+  else if (writeDone) title = "Clone partial";
+
+  const char* uidLine = "UID kept (not magic)";
+  if (block0Written) uidLine = magicGen1 ? "UID copied (gen1)" : "UID copied (gen2)";
+
+  drawLines(title, uidLine,
             "Blocks: " + String(blocksWritten) + (cloneWriteTrailers ? "  Trl: " + String(trailersWritten) : ""),
             "Failures: " + String(writeFailures));
 }
@@ -1886,6 +2369,147 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
 void cloneStoredDumpToPresentClassic1k(uint8_t slot) {
   if (!selectPresentCard("clone")) return;
   cloneStoredDumpToSelectedClassic1k(slot);
+}
+
+// Read-only hardware & card probe for live debugging.
+void probePresentCard() {
+  if (!selectPresentCard("probe")) return;
+  const uint8_t sak = rfid.uid.sak;
+  const uint8_t piccType = rfid.PICC_GetType(sak);
+  const String typeName = rfid.PICC_GetTypeName(piccType);
+  const String uid = uidToString();
+  const uint8_t uidSize = rfid.uid.size;
+  const bool compat = rfidIsClassic1kCompatibleSak(sak);
+  haltAndStopCrypto();
+
+  emitEventPrefix("probe");
+  Serial.print(",\"uid\":");
+  printJsonString(uid);
+  Serial.print(",\"uid_size\":");
+  Serial.print(uidSize);
+  Serial.print(",\"atqa\":");
+  printJsonString(bytesToHex(lastAtqa, 2));
+  Serial.print(",\"sak\":\"0x");
+  if (sak < 0x10) Serial.print('0');
+  Serial.print(sak, HEX);
+  Serial.print("\",\"type\":");
+  printJsonString(typeName);
+  Serial.print(",\"classic_1k_compatible\":");
+  Serial.print(compat ? "true" : "false");
+  Serial.print(",\"rfid_ver\":\"0x");
+  if (lastRfidVersionReg < 0x10) Serial.print('0');
+  Serial.print(lastRfidVersionReg, HEX);
+  Serial.println("\"}");
+  Serial.flush();
+}
+
+// Read-only full comparison of the card currently on the reader against a
+// stored slot (UID, Block 0, all copyable data blocks, and trailer access bits).
+void verifyStoredDumpAgainstPresentCard(uint8_t slot) {
+  const StoredDump& dump = storedDumps[slot];
+  if (!dump.valid) {
+    emitMessage("error", slotTitle(slot) + " is empty; read a source card first");
+    return;
+  }
+  if (!selectPresentCard("verify")) return;
+
+  const uint8_t sak = rfid.uid.sak;
+  const String cardUid = uidToString();
+  if (!rfidIsClassic1kCompatibleSak(sak)) {
+    emitMessage("error", "verify supports MIFARE Classic 1K only; SAK=0x" + String(sak, HEX));
+    haltAndStopCrypto();
+    return;
+  }
+
+  const bool uidMatch = (cardUid == dump.sourceUid);
+  bool block0Match = false;
+  uint8_t dataMatched = 0;
+  uint8_t dataMismatched = 0;
+  uint8_t dataUnreadable = 0;
+  uint8_t trailerAccessMatched = 0;
+  uint8_t trailerAccessMismatched = 0;
+  bool cardAlreadySelected = true;
+  SectorKeyCache keyCache;
+
+  for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
+    const uint8_t firstBlock = sector * 4;
+    byte keyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
+    byte key[kClassicKeySize] = {};
+    bool cardGone = false;
+    if (!authenticateDestSector(sector, cardUid, dump, cardAlreadySelected, cardGone,
+                                keyCache, keyType, key)) {
+      for (uint8_t offset = 0; offset < 3; ++offset) {
+        const uint8_t blk = firstBlock + offset;
+        if (isCopyableClassicDataBlock(blk) && dump.readable[blk]) dataUnreadable++;
+      }
+      continue;
+    }
+
+    for (uint8_t offset = 0; offset < 4; ++offset) {
+      const uint8_t blk = firstBlock + offset;
+      if (!dump.readable[blk]) continue;
+      byte buf[18] = {};
+      byte len = sizeof(buf);
+      if (rfid.MIFARE_Read(blk, buf, &len) == MFRC522_I2C::STATUS_OK && len == 18) {
+        if (blk == 0) {
+          block0Match = (memcmp(buf, dump.data[0], kClassicBlockSize) == 0);
+        } else if (isSectorTrailerBlock(blk)) {
+          if (memcmp(&buf[6], &dump.data[blk][6], 4) == 0) trailerAccessMatched++;
+          else trailerAccessMismatched++;
+        } else {
+          if (memcmp(buf, dump.data[blk], kClassicBlockSize) == 0) dataMatched++;
+          else dataMismatched++;
+        }
+      } else {
+        if (isCopyableClassicDataBlock(blk)) dataUnreadable++;
+        haltAndStopCrypto();
+        if (offset + 1 < 4) {
+          bool dummySel = false;
+          if (!tryAuthenticateKey(keyType, firstBlock, key, cardUid, dummySel, cardGone)) break;
+        }
+      }
+    }
+    haltAndStopCrypto();
+  }
+  haltAndStopCrypto();
+  lastAutoTriggeredUid = cardUid;
+
+  const bool dataExact = (dataMismatched == 0 && dataUnreadable == 0);
+  const bool exactMatch = uidMatch && block0Match && dataExact;
+  emitEventPrefix("verify");
+  Serial.print(",\"slot\":");
+  Serial.print(slot + 1);
+  Serial.print(",\"source_uid\":");
+  printJsonString(dump.sourceUid);
+  Serial.print(",\"card_uid\":");
+  printJsonString(cardUid);
+  Serial.print(",\"uid_match\":");
+  Serial.print(uidMatch ? "true" : "false");
+  Serial.print(",\"block0_match\":");
+  Serial.print(block0Match ? "true" : "false");
+  Serial.print(",\"data_matched\":");
+  Serial.print(dataMatched);
+  Serial.print(",\"data_mismatched\":");
+  Serial.print(dataMismatched);
+  Serial.print(",\"data_unreadable\":");
+  Serial.print(dataUnreadable);
+  Serial.print(",\"trailer_access_matched\":");
+  Serial.print(trailerAccessMatched);
+  Serial.print(",\"trailer_access_mismatched\":");
+  Serial.print(trailerAccessMismatched);
+  Serial.print(",\"exact_match\":");
+  Serial.print(exactMatch ? "true" : "false");
+  Serial.println('}');
+  Serial.flush();
+
+  const char* verifyTitle = "Verify mismatch";
+  if (exactMatch) verifyTitle = "Verify exact";
+  else if (dataExact) verifyTitle = "Verify data ok";
+
+  drawLines(verifyTitle,
+            "UID: " + String(uidMatch ? "MATCH" : "DIFF") + "  B0: " + String(block0Match ? "OK" : "DIFF"),
+            "Data OK: " + String(dataMatched) + "  Diff: " + String(dataMismatched),
+            "Unread: " + String(dataUnreadable) + "  TrlDiff: " + String(trailerAccessMismatched));
 }
 
 void writeLiteralDataBlock(const String& command) {
@@ -2087,10 +2711,13 @@ void adjustOption(int8_t delta) {
     const int v = (int)brightnessLevel + delta;
     brightnessLevel = (uint8_t)constrain(v, 0, kBrightnessLevels - 1);
     applyBrightness();
-  } else {
+  } else if (optionIndex == 1) {
     const int v = (int)soundLevel + delta;
     soundLevel = (uint8_t)constrain(v, 0, kSoundMax);
     if (soundLevel > 0) beep();
+  } else if (delta != 0) {
+    cloneWriteTrailers = !cloneWriteTrailers;
+    beep();
   }
   drawOptions();
 }
@@ -2226,8 +2853,8 @@ void handleKeyboardUi() {
 }
 
 void pollCardPreview() {
-  if (!rfidReady) return;
-  if (!wakeAndSelectCard()) {
+  if (!rfidReady || optionsOpen) return;
+  if (!wakeAndSelectCard(1)) {
     // Card lifted — reset auto-trigger so placing the same card again re-triggers.
     if (lastCard.valid) {
       lastCard.valid = false;
@@ -2269,11 +2896,13 @@ void pollCardPreview() {
     Serial.flush();
   }
 
-  // Auto-trigger: when a new card is placed, immediately start the appropriate
-  // action without waiting for Enter — only prompt confirmation when it would
-  // overwrite existing data. Guards against re-triggering while holding the card.
+  // Auto-trigger: when a new card is placed on the home HUD, start the
+  // appropriate action without waiting for Enter — only prompt confirmation
+  // when it would overwrite existing data. Never auto-trigger over a result
+  // screen (e.g. right after CLONE changes the card's UID) or options menu.
   const bool alreadyTriggered = (uid == lastAutoTriggeredUid);
-  if (isNewCard && !alreadyTriggered && pendingAction == PendingAction::None) {
+  if (isNewCard && !alreadyTriggered && pendingAction == PendingAction::None &&
+      !resultScreenActive && !optionsOpen) {
     lastAutoTriggeredUid = uid;
 
     if (selectedMode == UiMode::Read) {
@@ -2283,8 +2912,7 @@ void pollCardPreview() {
         emitMessage("auto", "card detected; slot occupied — Enter=overwrite, Esc=keep");
         drawArmedScreen();
         // Card left selected; arm window ticks down; user presses Enter to read.
-        rfid.PICC_HaltA();
-        rfid.PCD_StopCrypto1();
+        haltAndStopCrypto();
         return;
       } else {
         // Slot empty → read immediately, no confirmation needed.
@@ -2300,8 +2928,7 @@ void pollCardPreview() {
       armSelection(PendingAction::WriteSlot, RfidArmOrigin::AutoCard);
       emitMessage("auto", "card detected; write armed for " + slotSummary(selectedSlot) + " — Enter to confirm");
       drawArmedScreen();
-      rfid.PICC_HaltA();
-      rfid.PCD_StopCrypto1();
+      haltAndStopCrypto();
       return;
     }
 
@@ -2309,17 +2936,16 @@ void pollCardPreview() {
       armSelection(PendingAction::CloneSlot, RfidArmOrigin::AutoCard);
       emitMessage("auto", "card detected; clone armed for " + slotSummary(selectedSlot) + " — Enter to confirm");
       drawArmedScreen();
-      rfid.PICC_HaltA();
-      rfid.PCD_StopCrypto1();
+      haltAndStopCrypto();
       return;
     }
   }
 
   // If an action is armed, keep the armed sub-page live and updated with card info.
+  // Only repaint home when card presence/UID changed to avoid 20 Hz screen flicker.
   if (isArmedForSelection()) drawArmedScreen();
-  else if (!resultScreenActive) drawHome();
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
+  else if (!resultScreenActive && isNewCard) drawHome();
+  haltAndStopCrypto();
 }
 
 void processCommand(String command) {
@@ -2364,9 +2990,21 @@ void processCommand(String command) {
       emitStatus("slot");
     }
   } else if (command == "scan") {
+    const bool wasReady = rfidReady;
     lastI2cScan = scanI2cBus();
     rfidReady = hasRfid2OnBus();
+    if (rfidReady && !wasReady) refreshRfidStatus();
     emitStatus("i2c_scan");
+  } else if (command == "probe") {
+    probePresentCard();
+  } else if (command == "verify" || command.startsWith("verify ")) {
+    bool confirmed = false;
+    const int parsedSlot = parseOptionalSlot(commandTail(command, "verify"), confirmed);
+    if (parsedSlot < 0) {
+      emitMessage("error", "usage: verify [slot 1-" + String(kDumpSlotCount) + "]");
+    } else {
+      verifyStoredDumpAgainstPresentCard((uint8_t)parsedSlot);
+    }
   } else if (command == "store" || command.startsWith("store ")) {
     bool confirmed = false;
     const int parsedSlot = parseOptionalSlot(commandTail(command, "store"), confirmed);
@@ -2466,9 +3104,13 @@ void processCommand(String command) {
     }
   } else if (command == "trailers on") {
     cloneWriteTrailers = true;
-    emitMessage("trailers", "clone will WRITE sector trailers (risky)");
+    saveConfigToSd();
+    if (!resultScreenActive && !optionsOpen) drawStatusBar();
+    emitMessage("trailers", "clone will WRITE sector trailers (validated access bits)");
   } else if (command == "trailers off") {
     cloneWriteTrailers = false;
+    saveConfigToSd();
+    if (!resultScreenActive && !optionsOpen) drawStatusBar();
     emitMessage("trailers", "clone will skip sector trailers (safe)");
   } else if (command == "trailers") {
     emitMessage("trailers", cloneWriteTrailers ? "on (clone writes trailers)" : "off (clone skips trailers)");
@@ -2502,7 +3144,7 @@ void processCommand(String command) {
   } else if (command == "version") {
     emitMessage("version", String(kFwName) + " " + runningVersion());
   } else if (command == "help") {
-    emitMessage("help", "commands: status, slots, next, ui, mode read|write|clone, slot <1-4>, scan, store [slot] [confirm], dump [slot], write [slot] confirm, clone [slot] confirm, write-block <block> <32hex> confirm, keys, key add <12hex>, key clear confirm, key reset confirm, trailers on|off, sd, clear [slot] confirm|clear all confirm, reset-rfid, version, help");
+    emitMessage("help", "commands: status, slots, next, ui, mode read|write|clone, slot <1-4>, scan, probe, verify [slot], store [slot] [confirm], dump [slot], write [slot] confirm, clone [slot] confirm, write-block <block> <32hex> confirm, keys, key add <12hex>, key clear confirm, key reset confirm, trailers on|off, sd, clear [slot] confirm|clear all confirm, reset-rfid, version, help");
   } else {
     emitMessage("error", "unknown command: " + command);
   }
@@ -2667,6 +3309,7 @@ void setup() {
 
   Wire.end();
   Wire.begin(kGroveSda, kGroveScl, kI2cFrequency);
+  Wire.setTimeOut(50);
   delay(100);
 
   // GPIO5 is the LoRa Cap module's SPI CS pin. Both the SD card and the LoRa Cap

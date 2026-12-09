@@ -65,9 +65,21 @@
   proves exact modes under restrictive umask and changes final publication to
   exclusive directory reservation, so raced empty-directory/symlink targets
   are refused rather than replaced.
+- RFID2 v1.5.11 fixes read, write/copy, and clone reliability: prioritizes
+  `FFFFFFFFFFFF` and last-working keys, adds Key B authentication and write
+  fallback, validates `Status2Reg` Crypto1 state and fixes `PICC_HaltA` before
+  `PCD_StopCrypto1`, replaces the pinned library's uninitialized-length Gen1a
+  backdoor with a safe direct transceive, validates block 0 BCC/SAK/ATQA and
+  access-bit complements, writes block 0 before sector trailers with readback
+  verification, supports Classic-1K compatible SAKs (`0x08`/`0x28`/`0x88`),
+  fixes preview polling flicker and post-clone result wipe, adds on-device
+  Trailers toggle in Options, and adds read-only `probe` and `verify` commands.
 
 ## Latest verification
 
+- RFID2 v1.5.11 Launcher-OTA build: 621,312 bytes (Flash 620,941 B / 12.0%,
+  RAM 28,552 B / 8.7%), passing 7/7 RFID2 security + protocol ASan/UBSan tests
+  and root Cardputer tool checks.
 - RFID2 Task 7c Launcher-OTA build: 611,552 bytes.
 - Claude Buddy Task 7c Launcher-OTA build: 1,818,544 bytes.
 - Both fit Launcher `ota_0` limit: 5,177,344 bytes.

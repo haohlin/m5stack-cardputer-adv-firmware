@@ -38,8 +38,16 @@ assert_no_local_buddy_header() {
 }
 
 assert_app_version_contract() {
-  [[ "${APP_ID:-}" == "orca-buddy" ]] || return 0
-  python3 "$APP_DIR/scripts/check_version_contract.py" --app-root "$APP_DIR" >/dev/null
+  if [[ "${APP_ID:-}" == "orca-buddy" ]]; then
+    python3 "$APP_DIR/scripts/check_version_contract.py" --app-root "$APP_DIR" >/dev/null
+    return 0
+  fi
+  if [[ "${APP_ID:-}" == "rfid2" ]]; then
+    local fw_ver
+    fw_ver="$(sed -n 's/^constexpr char kFwVersion\[\] = "\([^"]*\)";$/\1/p' "$APP_DIR/src/main.cpp" | head -n 1)"
+    [[ -n "$fw_ver" ]] || die "cannot read kFwVersion from $APP_DIR/src/main.cpp"
+    [[ "$fw_ver" == "$APP_VERSION" ]] || die "rfid2 version mismatch: app.env=$APP_VERSION vs main.cpp=$fw_ver"
+  fi
 }
 
 file_size_bytes() {
@@ -141,8 +149,8 @@ stage_app() {
   load_app "$requested"
 
   local packaged sd_root target
-  packaged="$(package_app "$requested")"
-  sd_root="$(find_launcher_sd_root)"
+  packaged="$(package_app "$requested")" || exit 1
+  sd_root="$(find_launcher_sd_root)" || exit 1
   target="$(python3 "$CARDPUTER_ROOT/tools/cardputer/stage_to_launcher.py" \
     "$packaged" "$sd_root" "$LAUNCHER_SD_TOOLS_DIR" "$(basename "$packaged")" \
     "$APP_ARTIFACT_PREFIX")" || die "Launcher staging failed"

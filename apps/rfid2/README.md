@@ -29,13 +29,14 @@ configurable **multi-key dictionary** (seeded with public defaults), captures
 the full card (all 16 sectors / 64 blocks when the keys are known), and persists
 slots to **microSD** with full **RAM-only fallback** when no card is inserted.
 
-- **WRITE** copies the readable data blocks to a destination card (no UID, no
-  trailers) — safe.
-- **CLONE** copies the data blocks **and** rewrites UID / block 0 via the gen1a
-  backdoor (`MIFARE_SetUid` fallback for gen2) — this needs a **magic /
-  UID-changeable card**. Sector-trailer (keys + access-bit) copying is available
-  but **off by default** (`trailers on`) because a bad access-bit write can
-  permanently brick a sector.
+- **WRITE** copies the readable data blocks to a destination card with readback
+  verification (no UID, no trailers) — safe.
+- **CLONE** copies the data blocks, rewrites UID / block 0 (gen2/CUID direct
+  write first, then clean gen1a backdoor fallback, with BCC/SAK/ATQA guard and
+  post-write UID + block-0 verification) — this needs a **magic / UID-changeable
+  card**. Sector-trailer (keys + access-bit) copying is available via Options
+  (`M`) or `trailers on`, validated against MIFARE access-bit complement rules,
+  and **off by default**.
 
 Unknown (non-default) keys cannot be recovered (no Crypto1 cracking on this
 hardware) — see the cloning notes below and `CLAUDE.md`.
@@ -105,8 +106,9 @@ Keyboard shortcuts:
 - **Left / Right**: move within the focused row (change mode, or change slot).
 - `R` / `W` / `C`: jump straight to read / write / clone mode. `1`-`4`: jump to slot.
 - Enter: run selected read, or arm then confirm write/clone.
-- `M`: open Options (brightness + 5-level sound, default off). Up/Down pick,
-  Left/Right adjust; Esc / Back / `M` closes (saved to microSD).
+- `M`: open Options (brightness, 5-level sound default off, clone trailers
+  default off). Up/Down pick, Left/Right adjust; Esc / Back / `M` closes
+  (saved to microSD).
 - Backspace/Del: arm/confirm clearing the selected slot.
 - Backtick: cancel an armed action.
 
@@ -187,6 +189,8 @@ The firmware also accepts these USB serial commands at 115200 baud:
 - `mode read|write|clone`
 - `slot <1-4>`
 - `scan`
+- `probe`
+- `verify [slot]`
 - `store [slot] [confirm]`
 - `dump [slot]`
 - `write [slot] confirm`

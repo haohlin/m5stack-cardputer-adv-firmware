@@ -43,6 +43,7 @@ class Rfid2SecurityTests(unittest.TestCase):
                     "-Wall",
                     "-Wextra",
                     "-Werror",
+                    "-fsanitize=address,undefined",
                     "-I",
                     str(RFID2 / "src"),
                     str(ROOT / "tests" / "rfid2-security-test.cpp"),

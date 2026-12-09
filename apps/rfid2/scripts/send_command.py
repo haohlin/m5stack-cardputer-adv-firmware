@@ -56,6 +56,7 @@ def main() -> int:
         ser.write((args.command.strip() + "\n").encode("utf-8"))
         ser.flush()
 
+        verb = args.command.strip().split()[0].lower() if args.command.strip() else ""
         deadline = time.monotonic() + args.timeout
         saw_output = False
         while time.monotonic() < deadline:
@@ -63,7 +64,7 @@ def main() -> int:
             if raw:
                 saw_output = True
                 compact_print(raw.decode("utf-8", errors="replace"))
-                if args.command in {"store", "write", "dump", "scan", "status", "clear", "version", "help", "reset-rfid"}:
+                if verb in {"store", "write", "clone", "dump", "scan", "probe", "verify", "status", "slots", "keys", "key", "trailers", "sd", "clear", "version", "help", "reset-rfid"}:
                     # Keep reading briefly for related block_error lines.
                     deadline = min(deadline, time.monotonic() + 0.8)
 

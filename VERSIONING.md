@@ -8,6 +8,19 @@ They identify RFID2 only.
 Current collection metadata advances RFID2 to `1.5.9` for its renamed runtime
 identity (`m5stack-cardputer-adv-rfid2`) and published security hardening.
 
+`1.5.10` (local branch `rfid2-v1.5.10`) prioritized the factory key and kept
+leading entries from oversized `keys.txt` files.
+
+`1.5.11` incorporates those fixes and resolves the remaining RFID2 read, copy,
+and clone defects: Key A and Key B dictionary auth with last-working-key
+priority, clean `PICC_HaltA` -> `PCD_StopCrypto1` transitions and `Status2Reg`
+Crypto1 verification, Classic-1K compatible SAK support (`0x08`/`0x28`/`0x88`),
+a clean Gen1a backdoor replacing the library's uninitialized-length bug,
+block-0 BCC/SAK/ATQA validation before UID writes, block-0 writes before
+validated sector trailers, post-write and post-clone readback verification,
+an on-device Options toggle for trailer cloning, and `probe`/`verify` serial
+diagnostics.
+
 `claude-buddy-v1.3.0` is an immutable historical raw-source provenance tag. It
 records the recovered pre-Launcher source and observed historical image hash;
 it is not a Launcher release and must never be staged, installed, or flashed.

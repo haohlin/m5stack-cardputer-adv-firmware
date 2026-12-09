@@ -1,5 +1,5 @@
 .pio/
-.venv/
+.venv
 .DS_Store
 release/
 __pycache__/
