@@ -83,23 +83,23 @@ esptool is **only** used to restore the launcher if it is ever wiped:
   identity on every re-select. Seeded with public defaults in
   `seedDefaultKeyDictionary()`. Unknown-key sectors are simply reported failed
   (no Crypto1 cracking — see "Future / out of scope" below).
-- **Navigation** is two-row: **Up/Down** (`;`/`.`) pick the focused row (mode tabs
-  vs slot strip), **Left/Right** (`,`/`/`) move within it; a left-edge caret marks
-  the focused row (selected items keep their accent colour either way). `R`/`W`/`C`
-  jump mode, `1-4` jump slot, Enter run/arm, Del clear, backtick cancel. **M** opens
-  the options overlay (brightness, 5-level sound default off, clone trailers
-  default off; Esc/Back/M closes, saved to `config.txt`). Boot shows an animated
-  splash that waits for any key.
-- **Three modes / actions** (UI tabs READ/WRITE/CLONE):
-  - WRITE = safe: data blocks only with readback verification (no block 0, no
-    trailers), dest auth via Key A / Key B dict.
-  - CLONE = full: data blocks first, then block 0/UID (gen2/CUID direct
-    authenticated write first, then clean `openGen1aBackdoor()` fallback — avoiding
-    the pinned library's uninitialized-length `MIFARE_OpenUidBackdoor()` — with
-    BCC/SAK/ATQA safety guard and post-write UID + block-0 verification), then
-    sector trailers LAST when `cloneWriteTrailers` is enabled (off by default,
-    with access-bit complement validation). Magic card required for UID/block-0
-    writes.
+- **Navigation** is direct 1-step (no focus row): **Up/Down** (`;`/`.`), Space,
+  or Tab toggle **READ ↔ WRITE**; **Left/Right** (`,`/`/`) select **Slot 1–4**.
+  `R`/`W` (`C`) jump mode, `1-4` jump slot, Enter runs/confirms (or dismisses a
+  success screen), Del clears, Esc/backtick cancels/home. **M** opens the options
+  overlay (brightness, 5-level sound default off, trailer writes default off;
+  Esc/Back/M closes, saved to `config.txt`). Boot plays a brief animated splash
+  (~1.1 s) and enters the HUD automatically (any key skips early).
+- **Two modes / actions** (UI tabs **READ** and **WRITE**):
+  - READ = scans all 16 sectors into the selected slot (auto-reads empty slot;
+    asks confirmation before overwriting an occupied slot).
+  - WRITE = unified smart write: data blocks first with readback verification
+    (Key A + Key B fallback), then block 0/UID (gen2/CUID direct write first,
+    then clean `openGen1aBackdoor()` fallback, with BCC/SAK/ATQA safety guard
+    and post-write verification; standard fixed-UID cards report `Data written`
+    / `UID fixed (not magic)` with 0 errors), then sector trailers LAST when
+    `cloneWriteTrailers` is enabled (off by default, with access-bit complement
+    validation). `clone` remains a serial alias to unified `write`.
 - **UI is a 240×135 TFT HUD** (`drawHome`) with a per-mode accent (green/amber/red).
   `drawLines` paints full-screen result/notice screens and sets
   `resultScreenActive` so the preview poll won't repaint over a result.

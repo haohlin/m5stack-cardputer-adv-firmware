@@ -23,20 +23,22 @@ Standalone firmware for using the M5Stack Unit RFID2 on the Cardputer-Adv Grove
 port with owned MIFARE Classic 1K lab cards.
 
 This firmware initializes RFID2 at I2C address `0x28` on Grove pins `SDA=G2`
-and `SCL=G1`, then runs a keyboard-driven, slot-based lab-card flow with three
-modes — **READ**, **WRITE**, and **CLONE**. It authenticates sectors against a
-configurable **multi-key dictionary** (seeded with public defaults), captures
-the full card (all 16 sectors / 64 blocks when the keys are known), and persists
-slots to **microSD** with full **RAM-only fallback** when no card is inserted.
+and `SCL=G1`, then runs a keyboard-driven, slot-based lab-card flow with two
+modes — **READ** and **WRITE**. It authenticates sectors against a configurable
+**multi-key dictionary** (seeded with public defaults), captures the full card
+(all 16 sectors / 64 blocks when the keys are known), and persists slots to
+**microSD** with full **RAM-only fallback** when no card is inserted.
 
-- **WRITE** copies the readable data blocks to a destination card with readback
-  verification (no UID, no trailers) — safe.
-- **CLONE** copies the data blocks, rewrites UID / block 0 (gen2/CUID direct
-  write first, then clean gen1a backdoor fallback, with BCC/SAK/ATQA guard and
-  post-write UID + block-0 verification) — this needs a **magic / UID-changeable
-  card**. Sector-trailer (keys + access-bit) copying is available via Options
-  (`M`) or `trailers on`, validated against MIFARE access-bit complement rules,
-  and **off by default**.
+- **READ** scans a card into the selected slot (auto-reads on an empty slot;
+  asks for confirmation before overwriting an occupied slot).
+- **WRITE** writes all readable data blocks with readback verification and
+  automatically copies UID / block 0 when the destination is a **magic /
+  UID-changeable card** (gen2/CUID direct write first, clean gen1a backdoor
+  fallback, with BCC/SAK/ATQA guard and post-write verification). On standard
+  fixed-UID cards (such as M5Stack's F08 5-pack), it cleanly reports
+  `Data written` / `UID fixed (not magic)` with zero errors. Sector-trailer
+  (keys + access-bit) copying is available via Options (`M`) or `trailers on`,
+  validated against MIFARE access-bit complement rules, and **off by default**.
 
 Unknown (non-default) keys cannot be recovered (no Crypto1 cracking on this
 hardware) — see the cloning notes below and `CLAUDE.md`.
@@ -101,18 +103,18 @@ and clear on reset/power-cycle.
 
 Keyboard shortcuts:
 
-- **Up / Down**: pick the focused row — the mode line (READ/WRITE/CLONE) or the
-  slot line. A left-edge caret marks the focused row.
-- **Left / Right**: move within the focused row (change mode, or change slot).
-- `R` / `W` / `C`: jump straight to read / write / clone mode. `1`-`4`: jump to slot.
-- Enter: run selected read, or arm then confirm write/clone.
-- `M`: open Options (brightness, 5-level sound default off, clone trailers
+- **Up / Down** (`;` / `.`), **Space**, or **Tab**: toggle **READ ↔ WRITE**.
+- **Left / Right** (`,` / `/`): move between **Slot 1–4**.
+- `R` / `W`: jump straight to READ / WRITE (`C` also selects WRITE). `1`-`4`: jump to slot.
+- Enter: run READ, arm/confirm WRITE, or dismiss a success screen back to Home.
+- `M`: open Options (brightness, 5-level sound default off, trailer writes
   default off). Up/Down pick, Left/Right adjust; Esc / Back / `M` closes
   (saved to microSD).
 - Backspace/Del: arm/confirm clearing the selected slot.
-- Backtick: cancel an armed action.
+- Esc / Backtick: cancel an armed action or return to Home.
 
-On boot, an animated splash shows until you press any key.
+On boot, an animated splash plays briefly (~1.1 s) and enters the HUD
+automatically (any key skips it early).
 
 Expected limitations:
 

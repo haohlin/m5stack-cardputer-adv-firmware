@@ -16,8 +16,10 @@ class Rfid2SecurityTests(unittest.TestCase):
         source = (RFID2 / "src" / "main.cpp").read_text()
         self.assertIn("rfidConfirmedCommandLength(command.c_str(), &confirmedLength)", source)
         self.assertIn("rfidConfirmedCommandLength(tail.c_str(), &bodyLength)", source)
-        self.assertIn("serialDestructiveCardReady(PendingAction::WriteSlot", source)
-        self.assertIn("serialDestructiveCardReady(PendingAction::CloneSlot", source)
+        self.assertGreaterEqual(
+            source.count("serialDestructiveCardReady(PendingAction::WriteSlot, UiMode::Write"),
+            2,
+        )
         self.assertIn("RfidArmOrigin::PhysicalKeyboard", source)
         self.assertIn("RfidArmOrigin::AutoCard", source)
         self.assertIn("armedCardUid = uid;", source)

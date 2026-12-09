@@ -65,21 +65,25 @@
   proves exact modes under restrictive umask and changes final publication to
   exclusive directory reservation, so raced empty-directory/symlink targets
   are refused rather than replaced.
-- RFID2 v1.5.11 fixes read, write/copy, and clone reliability: prioritizes
-  `FFFFFFFFFFFF` and last-working keys, adds Key B authentication and write
-  fallback, validates `Status2Reg` Crypto1 state and fixes `PICC_HaltA` before
-  `PCD_StopCrypto1`, replaces the pinned library's uninitialized-length Gen1a
-  backdoor with a safe direct transceive, validates block 0 BCC/SAK/ATQA and
-  access-bit complements, writes block 0 before sector trailers with readback
-  verification, supports Classic-1K compatible SAKs (`0x08`/`0x28`/`0x88`),
-  fixes preview polling flicker and post-clone result wipe, adds on-device
-  Trailers toggle in Options, and adds read-only `probe` and `verify` commands.
+- RFID2 v1.6.0 simplifies the on-device workflow from three modes to two
+  (`READ` and unified smart `WRITE`): `WRITE` verifies all 47 data blocks,
+  automatically rewrites Block 0/UID on magic cards (Gen2/CUID first, clean
+  Gen1a fallback) while reporting fixed-UID cards (e.g. M5Stack F08) cleanly
+  as `Data written` without a false failure, removes two-row focus switching
+  (Up/Down toggles mode, Left/Right selects slot), adds an armed countdown and
+  same-UID warning, auto-advances the boot splash, and keeps `clone` as a
+  serial alias under the same physical-arm guard.
 
 ## Latest verification
 
-- RFID2 v1.5.11 Launcher-OTA build: 621,312 bytes (Flash 620,941 B / 12.0%,
-  RAM 28,552 B / 8.7%), passing 7/7 RFID2 security + protocol ASan/UBSan tests
-  and root Cardputer tool checks.
+- RFID2 v1.6.0 Launcher-OTA build: Flash 620,293 B / 12.0%, RAM 28,544 B /
+  8.7%, passing 7/7 RFID2 security + protocol ASan/UBSan tests and root
+  Cardputer tool checks.
+- RFID2 v1.5.11 verified live on physical Cardputer ADV + Unit RFID2 (I2C
+  `0x28`, `rfid_ver=0x15`, `sd_ready=true`): 64-block read dropped from 11.34s
+  (v1.5.9) to 1.71s; `probe` and `verify` confirmed 47/47 data blocks written
+  cleanly to M5Stack F08 card `C3 17 43 05` while wire telemetry (`gen2_status=9`
+  NACK, `gen1a_status=4` timeout) confirmed F08 fixed-UID hardware limit.
 - RFID2 Task 7c Launcher-OTA build: 611,552 bytes.
 - Claude Buddy Task 7c Launcher-OTA build: 1,818,544 bytes.
 - Both fit Launcher `ota_0` limit: 5,177,344 bytes.

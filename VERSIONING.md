@@ -21,6 +21,14 @@ validated sector trailers, post-write and post-clone readback verification,
 an on-device Options toggle for trailer cloning, and `probe`/`verify` serial
 diagnostics.
 
+`1.6.0` streamlines the UI and workflow to two modes (`READ` and `WRITE`):
+`WRITE` unifies data writing with automatic UID/block-0 copying on magic cards
+(reporting fixed-UID cards like M5Stack F08 cleanly as `Data written` with 0
+errors), removes focus-row switching (Up/Down toggles READ/WRITE, Left/Right
+picks Slot 1-4), adds a flicker-free arm countdown and same-UID warning on the
+confirm screen, auto-advances the boot splash, and keeps `clone` as a serial
+alias under the same physical-arm guard.
+
 `claude-buddy-v1.3.0` is an immutable historical raw-source provenance tag. It
 records the recovered pre-Launcher source and observed historical image hash;
 it is not a Launcher release and must never be staged, installed, or flashed.

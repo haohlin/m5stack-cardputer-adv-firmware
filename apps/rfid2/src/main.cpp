@@ -17,7 +17,7 @@ constexpr char kFwName[] = "m5stack-cardputer-adv-rfid2";
 // output also read the runtime app description (esp_app_get_description())
 // which is always accurate for the actually-running binary regardless of
 // which OTA slot it was installed to.
-constexpr char kFwVersion[] = "1.5.11";
+constexpr char kFwVersion[] = "1.6.0";
 constexpr uint8_t kRfidI2cAddress = 0x28;
 constexpr int kRfidResetPin = -1;
 constexpr int kGroveSda = 2;
@@ -105,29 +105,22 @@ struct StoredDump {
 enum class UiMode : uint8_t {
   Read = 0,
   Write = 1,
-  Clone = 2,
 };
-constexpr uint8_t kUiModeCount = 3;
+constexpr uint8_t kUiModeCount = 2;
 
 enum class PendingAction : uint8_t {
   None = 0,
   ReadOverwrite,
   WriteSlot,
-  CloneSlot,
   ClearSlot,
 };
 
 StoredDump storedDumps[kDumpSlotCount];
 UiMode selectedMode = UiMode::Read;
 uint8_t selectedSlot = 0;
-// Which HUD row arrow keys steer: 0 = mode row (READ/WRITE/CLONE), 1 = slot row.
-// Up/Down pick the row; Left/Right move within the focused row.
-uint8_t focusRow = 0;
-constexpr uint8_t kFocusModeRow = 0;
-constexpr uint8_t kFocusSlotRow = 1;
 
 // Options overlay (opened with M): screen brightness, sound (default OFF), and
-// clone trailer writes (default OFF).
+// trailer writes (default OFF).
 bool optionsOpen = false;
 uint8_t optionIndex = 0;            // 0 = brightness, 1 = sound, 2 = trailers
 constexpr uint8_t kOptionCount = 3;
@@ -162,6 +155,7 @@ struct StatusCache {
 // vanish within ~50ms. Cleared as soon as the home HUD is drawn (any navigation
 // keypress), which resumes the live preview.
 bool resultScreenActive = false;
+bool resultScreenIsSuccess = false;
 
 // Multi-key dictionary (Bruce-style): std::set<String> of uppercase 12-hex-char
 // keys, auto-deduplicating and capped by RFID_MAX_MIFARE_KEYS. Seeded in
@@ -189,8 +183,8 @@ uint16_t bannerAccentFor(const String& title) {
   t.toLowerCase();
   if (t.indexOf("fail") >= 0 || t.indexOf("block") >= 0 || t.indexOf("unsupported") >= 0 || t.indexOf("not ") >= 0) return kColClone;
   if (t.indexOf("armed") >= 0 || t.indexOf("has data") >= 0) return kColArmed;
-  if (t.indexOf("clone") >= 0) return kColClone;
-  if (t.indexOf("saved") >= 0 || t.indexOf("complete") >= 0 || t.indexOf("written") >= 0) return kColOk;
+  if (t.indexOf("partial") >= 0) return kColWrite;
+  if (t.indexOf("saved") >= 0 || t.indexOf("complete") >= 0 || t.indexOf("written") >= 0 || t.indexOf("exact") >= 0) return kColOk;
   return kColInfo;
 }
 
@@ -204,14 +198,20 @@ void drawBanner(const String& title, uint16_t accent) {
   d.print(title);
 }
 
-// Full-screen transient result/notice screen: accent banner + up to 3 body lines.
-void drawLines(const char* title, const String& line1 = "", const String& line2 = "", const String& line3 = "") {
+// Full-screen transient result/notice screen: accent banner, up to 3 body lines,
+// and an optional contextual action footer bar.
+void drawLines(const char* title, const String& line1 = "", const String& line2 = "",
+               const String& line3 = "", const String& footer = "Esc home") {
   auto& d = M5.Display;
+  const int W = d.width();
+  const int H = d.height();
+  const uint16_t accent = bannerAccentFor(title);
   d.fillScreen(kColBg);
   resultScreenActive = true;
-  drawBanner(title, bannerAccentFor(title));
+  resultScreenIsSuccess = (accent == kColOk);
+  drawBanner(title, accent);
   d.setTextSize(1);
-  int y = 26;
+  int y = 28;
   const String lines[3] = {line1, line2, line3};
   for (const String& line : lines) {
     if (line.length()) {
@@ -219,7 +219,14 @@ void drawLines(const char* title, const String& line1 = "", const String& line2 
       d.setCursor(6, y);
       d.print(line);
     }
-    y += 13;
+    y += 15;
+  }
+  if (footer.length()) {
+    const int barY = H - 13;
+    d.fillRect(0, barY, W, 13, kColBar);
+    d.setTextColor(kColDim, kColBar);
+    d.setCursor(4, barY + 3);
+    d.print(footer);
   }
 }
 
@@ -227,7 +234,6 @@ const char* modeName(UiMode mode) {
   switch (mode) {
     case UiMode::Read: return "READ";
     case UiMode::Write: return "WRITE";
-    case UiMode::Clone: return "CLONE";
   }
   return "READ";
 }
@@ -236,9 +242,17 @@ uint16_t accentForMode(UiMode mode) {
   switch (mode) {
     case UiMode::Read: return kColRead;
     case UiMode::Write: return kColWrite;
-    case UiMode::Clone: return kColClone;
   }
   return kColText;
+}
+
+bool dumpHasNonDefaultKeys(const StoredDump& dump) {
+  static const byte kFactory[kClassicKeySize] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  for (uint8_t s = 0; s < kClassic1kSectors; ++s) {
+    if (dump.keyKnown[s] && memcmp(dump.keyA[s], kFactory, kClassicKeySize) != 0) return true;
+    if (dump.keyBKnown[s] && memcmp(dump.keyB[s], kFactory, kClassicKeySize) != 0) return true;
+  }
+  return false;
 }
 
 String slotTitle(uint8_t slot) {
@@ -415,25 +429,20 @@ void drawStatusBar() {
   }
 }
 
-// Home HUD: status bar, mode tabs, slot strip, content panel, and a contextual
-// action bar. Mode accent (green/amber/red) and the yellow "armed" bar make the
-// current state and the next keypress obvious at a glance on the 240x135 screen.
+// Home HUD: status bar, 2 wide mode tabs (READ / WRITE), 4-slot strip,
+// card + slot info panel, and a contextual bottom key bar.
+// Up/Down toggle mode directly; Left/Right pick slot directly (no focus row).
 void drawHome(const String& footer = "") {
   const bool armed = isArmedForSelection();
-  String action;
-  switch (selectedMode) {
-    case UiMode::Read: action = "ENTER read into slot"; break;
-    case UiMode::Write: action = "ENTER arm write"; break;
-    case UiMode::Clone: action = "ENTER arm CLONE (UID)"; break;
-  }
+  String action = (selectedMode == UiMode::Read)
+                      ? "U/D mode  L/R slot  DEL clr  M opt"
+                      : "ENTER write  L/R slot  U/D mode  M";
   if (pendingAction == PendingAction::ReadOverwrite && armed) {
-    action = "ENTER overwrite  ESC keep";
+    action = "ENTER overwrite  Esc keep";
   } else if (pendingAction == PendingAction::WriteSlot && armed) {
-    action = "ENTER confirm write";
-  } else if (pendingAction == PendingAction::CloneSlot && armed) {
-    action = "ENTER CLONE incl UID!";
+    action = "ENTER confirm write  Esc cancel";
   } else if (pendingAction == PendingAction::ClearSlot && armed) {
-    action = "DEL confirm clear";
+    action = "DEL confirm clear  Esc cancel";
   }
 
   auto& d = M5.Display;
@@ -442,20 +451,19 @@ void drawHome(const String& footer = "") {
   const uint16_t accent = accentForMode(selectedMode);
   d.fillScreen(kColBg);
   resultScreenActive = false;
+  resultScreenIsSuccess = false;
   d.setTextSize(1);
 
   drawStatusBar();
 
-  // Mode tabs: READ / WRITE / CLONE, active one filled with its accent.
-  const int tabsY = 18, tabsH = 15;
+  // Mode tabs: READ / WRITE (2 wide tabs), active one filled with its accent.
+  const int tabsY = 17, tabsH = 16;
   const int tabW = W / kUiModeCount;
   for (uint8_t i = 0; i < kUiModeCount; ++i) {
     const char* nm = modeName((UiMode)i);
     const uint16_t acc = accentForMode((UiMode)i);
     const int x = i * tabW;
     if ((uint8_t)selectedMode == i) {
-      // Selected mode always keeps its accent colour; focus is shown by the left
-      // caret (not by greying), so the active mode stays clearly readable.
       d.fillRect(x + 2, tabsY, tabW - 4, tabsH, acc);
       d.setTextColor(kColBg, acc);
     } else {
@@ -466,8 +474,8 @@ void drawHome(const String& footer = "") {
     d.print(nm);
   }
 
-  // Slot strip: filled = has data (cyan), empty = slate. Selected slot is boxed
-  // in the mode accent.
+  // Slot strip: filled = has data (cyan + dot), empty = slate. Selected slot
+  // always gets a crisp white 2px selection frame.
   const int slotY = 38, slotH = 16;
   const int slotW = W / kDumpSlotCount;
   for (uint8_t s = 0; s < kDumpSlotCount; ++s) {
@@ -476,37 +484,18 @@ void drawHome(const String& footer = "") {
     const uint16_t fill = dd.valid ? kColInfo : kColBar;
     d.fillRect(x + 3, slotY, slotW - 6, slotH, fill);
     if (selectedSlot == s) {
-      // Selected slot keeps its accent box regardless of focus; the caret marks
-      // which row Left/Right steers.
-      d.drawRect(x + 1, slotY - 2, slotW - 2, slotH + 4, accent);
-      d.drawRect(x + 2, slotY - 1, slotW - 4, slotH + 2, accent);  // 2px = thicker
+      d.drawRect(x + 1, slotY - 2, slotW - 2, slotH + 4, kColText);
+      d.drawRect(x + 2, slotY - 1, slotW - 4, slotH + 2, kColText);
     }
-    // Slot label: just the number. A filled dot shows the slot has data —
-    // no version number (it's meaningless to the user).
     d.setTextColor(dd.valid ? kColBg : kColDim, fill);
     d.setCursor(x + (slotW - kGlyphW) / 2, slotY + 4);
     d.print(String(s + 1));
     if (dd.valid) {
-      // Small filled dot bottom-right of the slot to indicate data present
       d.fillCircle(x + slotW - 7, slotY + slotH - 4, 2, kColBg);
     }
   }
 
-  // Moving selection box: a bright white outline around the SELECTED item on the
-  // currently-focused line. It hops between the mode line and the slot line as you
-  // press Up/Down, so the active selection is always unambiguous (the per-line
-  // accent fill/box stays, showing the selection each line will remember).
-  if (focusRow == kFocusModeRow) {
-    const int x = (uint8_t)selectedMode * tabW;
-    d.drawRect(x + 1, tabsY - 1, tabW - 2, tabsH + 2, kColText);
-    d.drawRect(x, tabsY - 2, tabW, tabsH + 4, kColText);
-  } else {
-    const int x = selectedSlot * slotW;
-    d.drawRect(x + 1, slotY - 3, slotW - 2, slotH + 6, kColText);
-    d.drawRect(x, slotY - 4, slotW, slotH + 8, kColText);
-  }
-
-  // Content panel: three rows below the slot strip.
+  // Content panel: live card row, selected slot summary, and contextual prompt.
   int y = 60;
   const StoredDump& cur = storedDumps[selectedSlot];
 
@@ -514,38 +503,44 @@ void drawHome(const String& footer = "") {
     d.fillRect(0, y - 1, W, 13, 0x0420);
     d.setTextColor(kColOk, 0x0420);
     d.setCursor(4, y);
-    d.print("ON  " + lastCard.uid);
+    String cardLine = "ON  " + lastCard.uid;
+    if (lastCard.typeName.length()) {
+      cardLine += "  " + lastCard.typeName;
+    }
+    if ((int)cardLine.length() > 38) cardLine = cardLine.substring(0, 38);
+    d.print(cardLine);
   } else {
     d.setTextColor(kColDim, kColBg);
     d.setCursor(4, y);
-    d.print("No card on reader");
+    d.print("Tap card on reader");
   }
-  y += 15;
+
+  y += 16;
   d.setCursor(4, y);
   if (cur.valid) {
     d.setTextColor(kColInfo, kColBg);
-    d.printf("Slot %u: %ub %us/16  %s",
-      (unsigned)(selectedSlot+1), (unsigned)cur.blocksRead,
-      (unsigned)cur.sectorsRead, compactUidForHud(cur.sourceUid).c_str());
+    d.printf("Slot %u: %s  %ub",
+      (unsigned)(selectedSlot + 1), compactUidForHud(cur.sourceUid).c_str(),
+      (unsigned)cur.blocksRead);
   } else {
     d.setTextColor(kColDim, kColBg);
-    d.printf("Slot %u: empty", (unsigned)(selectedSlot+1));
+    d.printf("Slot %u: empty", (unsigned)(selectedSlot + 1));
   }
-  y += 13;
+
+  y += 15;
   d.setCursor(4, y);
-  switch (selectedMode) {
-    case UiMode::Read:
-      d.setTextColor(kColDim, kColBg);
-      d.print(cur.valid ? "Place card → auto-reads" : "Place card to read it");
-      break;
-    case UiMode::Write:
-      if (cur.valid) { d.setTextColor(kColDim,  kColBg); d.print("Place dest card to write"); }
-      else           { d.setTextColor(kColClone, kColBg); d.print("Slot empty — READ first"); }
-      break;
-    case UiMode::Clone:
-      if (cur.valid) { d.setTextColor(kColDim,  kColBg); d.print("Place MAGIC card to clone"); }
-      else           { d.setTextColor(kColClone, kColBg); d.print("Slot empty — READ first"); }
-      break;
+  if (selectedMode == UiMode::Read) {
+    d.setTextColor(kColDim, kColBg);
+    d.print(cur.valid ? "Tap card to overwrite slot" : "Tap card to read & save");
+  } else if (!cur.valid) {
+    d.setTextColor(kColClone, kColBg);
+    d.print("Slot empty - press R to read");
+  } else if (dumpHasNonDefaultKeys(cur) && !cloneWriteTrailers) {
+    d.setTextColor(kColWrite, kColBg);
+    d.print("Custom keys: M -> Trailers ON");
+  } else {
+    d.setTextColor(kColDim, kColBg);
+    d.print("Tap new card -> ENTER to write");
   }
 
   // Action bar: yellow when armed, otherwise the mode accent.
@@ -560,34 +555,34 @@ void drawHome(const String& footer = "") {
   d.print(hint);
 }
 
-// Options overlay: a focused settings card with a highlighted active row, a
-// segmented brightness meter, and an ON/OFF sound pill. Same tactical-terminal
-// language as the HUD (cyan chrome, accent fills, full-width action bar).
-// Armed sub-page: shown while waiting for a card to confirm WRITE / CLONE /
-// READ-overwrite. Re-drawn only when state actually changes so the display
-// is stable even though pollCardPreview fires every 50 ms.
-// Uses M5Canvas sprite → pushed atomically, zero flicker.
+// Armed sub-page: shown while confirming WRITE or READ-overwrite.
+// Redraws only when card state, mode, or whole-second countdown changes.
+// Uses M5Canvas sprite -> pushed atomically, zero flicker.
 namespace {
   struct ArmedScreenCache {
     bool    cardValid = false;
     String  cardUid;
-    bool    dirty     = true;  // true = must redraw on next call
+    int8_t  secsLeft  = -1;
+    bool    dirty     = true;
     UiMode  mode      = UiMode::Read;
   } _armedCache;
 }
 
 void drawArmedScreen() {
-  // Only redraw when card state or mode changes — no countdown means no
-  // per-second redraws, so a held card produces a completely stable screen.
+  const int32_t remMs = (int32_t)(armedUntilMs - millis());
+  const int8_t secsLeft = remMs > 0 ? (int8_t)((remMs + 999) / 1000) : 0;
+
   if (!_armedCache.dirty            &&
       _armedCache.cardValid == lastCard.valid &&
       _armedCache.cardUid   == lastCard.uid   &&
+      _armedCache.secsLeft  == secsLeft       &&
       _armedCache.mode      == armedMode) {
     resultScreenActive = true;
     return;
   }
   _armedCache.cardValid = lastCard.valid;
   _armedCache.cardUid   = lastCard.uid;
+  _armedCache.secsLeft  = secsLeft;
   _armedCache.dirty     = false;
   _armedCache.mode      = armedMode;
 
@@ -595,9 +590,8 @@ void drawArmedScreen() {
   const int W = disp.width();
   const int H = disp.height();
   resultScreenActive = true;
+  resultScreenIsSuccess = false;
 
-  // Render into an off-screen sprite so the push is atomic (no flicker).
-  // If allocation fails, draw directly to the display.
   M5Canvas cv(&disp);
   cv.setColorDepth(16);
   cv.createSprite(W, H);
@@ -607,48 +601,56 @@ void drawArmedScreen() {
 
   const uint16_t accent = accentForMode(armedMode);
 
-  // Title bar
+  // Title bar + remaining arm window countdown
   d.fillRect(0, 0, W, 16, accent);
   d.setTextColor(kColBg, accent);
   d.setCursor(5, 4);
-  d.print(armedMode == UiMode::Write ? "WRITE" :
-          armedMode == UiMode::Clone ? "CLONE" : "READ overwrite");
+  d.print(armedMode == UiMode::Write ? "WRITE " + slotTitle(armedSlot)
+                                     : "OVERWRITE " + slotTitle(armedSlot));
+  String cd = String((int)secsLeft) + "s";
+  d.setCursor(W - (int)cd.length() * kGlyphW - 5, 4);
+  d.print(cd);
 
-  // Slot info
+  // Saved slot info
   const StoredDump& dump = storedDumps[armedSlot];
   d.setTextColor(kColInfo, kColBg);
   d.setCursor(4, 22);
   if (dump.valid)
-    d.printf("Slot %u: %ub %us/16  %s",
-             (unsigned)(armedSlot+1), (unsigned)dump.blocksRead,
-             (unsigned)dump.sectorsRead, compactUidForHud(dump.sourceUid).c_str());
+    d.printf("Saved: %s (%ub)",
+             compactUidForHud(dump.sourceUid).c_str(), (unsigned)dump.blocksRead);
   else
-    d.printf("Slot %u: empty", (unsigned)(armedSlot+1));
+    d.printf("Slot %u: empty", (unsigned)(armedSlot + 1));
 
   // Card area
+  const bool sameUid = armedMode == UiMode::Write && dump.valid &&
+                       lastCard.valid && lastCard.uid == dump.sourceUid;
   if (lastCard.valid) {
-    d.fillRect(0, 36, W, 22, 0x0420);
-    d.setTextColor(kColOk, 0x0420);
+    const uint16_t cardBg = sameUid ? 0x6000 : 0x0420;
+    const uint16_t cardFg = sameUid ? kColArmed : kColOk;
+    d.fillRect(0, 36, W, 24, cardBg);
+    d.setTextColor(cardFg, cardBg);
     d.setCursor(4, 40);
-    d.printf("Card: %s", lastCard.uid.c_str());
-    d.setTextColor(kColDim, 0x0420);
+    d.printf("Card:  %s", lastCard.uid.c_str());
+    d.setTextColor(sameUid ? kColText : kColDim, cardBg);
     d.setCursor(4, 51);
-    d.print(lastCard.typeName.substring(0, 22));
+    d.print(sameUid ? "! SAME UID AS SOURCE CARD !" : lastCard.typeName.substring(0, 28));
     d.setTextColor(kColText, kColBg);
-    d.setCursor(4, 62);
-    if      (armedMode == UiMode::Clone) d.print("ENTER to clone  Esc to cancel");
-    else if (armedMode == UiMode::Read)  d.print("ENTER to overwrite  Esc to cancel");
-    else                                 d.print("ENTER to write  Esc to cancel");
+    d.setCursor(4, 68);
+    if (armedMode == UiMode::Read) {
+      d.print("ENTER overwrite   Esc keep");
+    } else if (sameUid) {
+      d.print("Swap card, or ENTER anyway");
+    } else {
+      d.print("Copies data + UID if magic");
+    }
   } else {
     d.setTextColor(kColDim, kColBg);
-    d.setCursor(W/2 - 8*kGlyphW/2, 44);
-    d.print("Waiting...");
+    d.setCursor(4, 44);
+    d.print("Waiting for card...");
     d.setCursor(4, 58);
-    if      (armedMode == UiMode::Clone) d.print("Place MAGIC card on reader");
-    else if (armedMode == UiMode::Read)  d.print("Place source card on reader");
-    else                                 d.print("Place destination card on reader");
-    d.setTextColor(kColDim, kColBg);
-    d.setCursor(4, 72);
+    d.print(armedMode == UiMode::Read ? "Tap source card on reader"
+                                      : "Tap destination card on reader");
+    d.setCursor(4, 74);
     d.print("Esc to cancel");
   }
 
@@ -761,7 +763,7 @@ void armSelection(PendingAction action, RfidArmOrigin origin) {
   armedMode = selectedMode;
   armedSlot = selectedSlot;
   armedUntilMs = rfidWriteArmDeadline(millis());
-  armedCardUid = ((action == PendingAction::WriteSlot || action == PendingAction::CloneSlot) && lastCard.valid)
+  armedCardUid = (action == PendingAction::WriteSlot && lastCard.valid)
                      ? lastCard.uid
                      : "";
   _armedCache.dirty = true;  // force full redraw on first drawArmedScreen() call
@@ -781,17 +783,11 @@ void moveSlot(int8_t delta) {
   drawHome();
 }
 
-void cycleMode(int8_t delta) {
-  const int8_t next = ((int8_t)selectedMode + delta + kUiModeCount) % kUiModeCount;
-  selectedMode = (UiMode)next;
+void toggleMode() {
+  selectedMode = (selectedMode == UiMode::Read) ? UiMode::Write : UiMode::Read;
   cancelArm();
   resetAutoTrigger();
   drawHome();
-}
-
-void setFocusRow(uint8_t row) {
-  focusRow = row <= kFocusSlotRow ? row : kFocusModeRow;
-  drawHome();  // focus change keeps the current selection (and any armed action)
 }
 
 String uidToString() {
@@ -824,17 +820,6 @@ bool isCopyableClassicDataBlock(uint8_t block) {
   return block != 0 && !isSectorTrailerBlock(block);
 }
 
-int parseClassicBlockNumber(const String& value) {
-  if (!value.length()) return -1;
-  int block = 0;
-  for (size_t i = 0; i < value.length(); ++i) {
-    if (!isDigit(value[i])) return -1;
-    block = block * 10 + (value[i] - '0');
-    if (block >= kClassic1kBlocks) return -1;
-  }
-  return block;
-}
-
 int parseSlotNumber(String value) {
   value.trim();
   if (!value.length()) return -1;
@@ -858,21 +843,6 @@ int parseHexNibble(char c) {
 bool parseHexBytes(const String& hex, byte* out, size_t len) {
   if (hex.length() != len * 2) return false;
   for (size_t i = 0; i < len; ++i) {
-    const int hi = parseHexNibble(hex[i * 2]);
-    const int lo = parseHexNibble(hex[i * 2 + 1]);
-    if (hi < 0 || lo < 0) return false;
-    out[i] = (byte)((hi << 4) | lo);
-  }
-  return true;
-}
-
-bool parseClassicBlockHex(String hex, byte out[kClassicBlockSize]) {
-  hex.replace(" ", "");
-  hex.replace(":", "");
-  hex.replace("-", "");
-  if (hex.length() != kClassicBlockSize * 2) return false;
-
-  for (uint8_t i = 0; i < kClassicBlockSize; ++i) {
     const int hi = parseHexNibble(hex[i * 2]);
     const int lo = parseHexNibble(hex[i * 2 + 1]);
     if (hi < 0 || lo < 0) return false;
@@ -1034,14 +1004,6 @@ bool authenticateSectorWithKeyType(byte keyType, uint8_t firstBlock, const Strin
     if (cardGone) return false;
   }
   return false;
-}
-
-bool authenticateSectorWithDictionary(uint8_t firstBlock, byte outKey[kClassicKeySize]) {
-  bool alreadySelected = false;
-  bool cardGone = false;
-  const String expectedUid = uidToString();
-  return authenticateSectorWithKeyType(MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A, firstBlock,
-                                       expectedUid, outKey, alreadySelected, cardGone);
 }
 
 // Cleanly ends a Crypto1 session: sends HLTA first (encrypted if Crypto1 is
@@ -1475,8 +1437,6 @@ void emitStatus(const char* reason) {
     printJsonString("read_overwrite");
   } else if (pendingAction == PendingAction::WriteSlot) {
     printJsonString("write");
-  } else if (pendingAction == PendingAction::CloneSlot) {
-    printJsonString("clone");
   } else if (pendingAction == PendingAction::ClearSlot) {
     printJsonString("clear");
   } else {
@@ -1978,128 +1938,22 @@ void storeSelectedClassic1k(uint8_t slot) {
   emitStoredSummary("store", slot, nextDump.valid ? storedDumps[slot] : nextDump,
                     nextDump.valid ? "ok" : "no_blocks_read");
   if (nextDump.valid) {
+    const String saveMsg = sdReady ? (saved ? "Saved to SD" : "SD save failed") : "RAM only (no SD)";
     drawLines("Read saved",
-              slotTitle(slot) + "  " + storedDumps[slot].sourceUid,
+              slotTitle(slot) + ": " + storedDumps[slot].sourceUid,
               String(storedDumps[slot].blocksRead) + " blocks  " + String(storedDumps[slot].sectorsRead) + "/16 sectors",
-              sdReady ? (saved ? "Saved to SD" : "SD save failed") : "RAM only (no SD)");
+              saveMsg + (dumpHasNonDefaultKeys(storedDumps[slot]) ? "  (custom keys)" : ""),
+              "W write slot   Esc home");
   } else {
     drawLines("Read failed", "Auth failed " + String(nextDump.sectorsFailed) + "/16 sectors",
-              "Card may use non-default keys", "Retry, or add keys (serial)");
+              "Card may use non-default keys", "Retry, or add keys (serial)",
+              "ENTER retry   Esc home");
   }
 }
 
 void storePresentClassic1k(uint8_t slot) {
   if (!selectPresentCard("store")) return;
   storeSelectedClassic1k(slot);
-}
-
-void writeStoredDumpToSelectedClassic1k(uint8_t slot) {
-  StoredDump& dump = storedDumps[slot];
-  if (!dump.valid) {
-    emitMessage("error", slotTitle(slot) + " is empty; select/read a slot first");
-    drawLines("Write blocked", slotTitle(slot) + " empty", "Select READ first");
-    return;
-  }
-
-  const uint8_t sak = rfid.uid.sak;
-  const uint8_t piccType = rfid.PICC_GetType(sak);
-  const String typeName = rfid.PICC_GetTypeName(piccType);
-  const String destUid = uidToString();
-  if (!rfidIsClassic1kCompatibleSak(sak)) {
-    emitMessage("error", "write supports MIFARE Classic 1K only; detected " + typeName);
-    drawLines("Write unsupported", "Need MIFARE 1K", "Detected:", typeName);
-    haltAndStopCrypto();
-    return;
-  }
-
-  if (destUid == dump.sourceUid) {
-    emitMessage("error", "destination UID matches stored source UID; refusing to overwrite the source card");
-    drawLines("Write blocked", "Destination matches", "stored source UID");
-    haltAndStopCrypto();
-    return;
-  }
-
-  uint8_t blocksWritten = 0;
-  uint8_t writeFailures = 0;
-  bool cardAlreadySelected = true;
-  SectorKeyCache keyCache;
-
-  for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
-    // Live progress
-    {
-      auto& d = M5.Display;
-      const int W = d.width();
-      d.fillScreen(kColBg);
-      resultScreenActive = true;
-      d.fillRect(0, 0, W, 16, kColWrite);
-      d.setTextColor(kColBg, kColWrite); d.setTextSize(1);
-      d.setCursor(5, 4); d.print("Writing...");
-      d.setTextColor(kColText, kColBg);
-      d.setCursor(4, 22); d.printf("Dest: %s", destUid.c_str());
-      d.setCursor(4, 36); d.printf("Sector %u / %u", (unsigned)sector + 1, (unsigned)kClassic1kSectors);
-      const int pbX = 4, pbY = 52, pbW = W - 8;
-      d.drawRect(pbX, pbY, pbW, 8, kColDim);
-      d.fillRect(pbX+1, pbY+1, (pbW-2)*(sector+1)/kClassic1kSectors, 6, kColWrite);
-      d.setTextColor(kColDim, kColBg);
-      d.setCursor(4, 68); d.printf("Written: %u  Errors: %u", (unsigned)blocksWritten, (unsigned)writeFailures);
-      M5Cardputer.update();
-    }
-    const uint8_t firstBlock = sector * 4;
-    uint8_t sectorWorkBlocks = 0;
-    for (uint8_t offset = 0; offset < 3; ++offset) {
-      const uint8_t block = firstBlock + offset;
-      if (dump.readable[block] && isCopyableClassicDataBlock(block)) {
-        sectorWorkBlocks++;
-      }
-    }
-    if (sectorWorkBlocks == 0) continue;
-
-    // Authenticate the DESTINATION sector with the key dictionary (its current
-    // key, not the source's), trying Key A then Key B if needed.
-    byte activeKeyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
-    byte activeKey[kClassicKeySize] = {};
-    bool cardGone = false;
-    if (!authenticateDestSector(sector, destUid, dump, cardAlreadySelected, cardGone,
-                                keyCache, activeKeyType, activeKey)) {
-      writeFailures += sectorWorkBlocks;
-      emitBlockError("auth_write", sector, firstBlock, MFRC522_I2C::STATUS_ERROR);
-      continue;
-    }
-
-    for (uint8_t offset = 0; offset < 3; ++offset) {
-      const uint8_t block = firstBlock + offset;
-      if (!dump.readable[block] || !isCopyableClassicDataBlock(block)) continue;
-      const byte status = writeBlockWithKeyBFallback(
-          sector, block, dump.data[block], destUid, dump, true,
-          keyCache, activeKeyType, activeKey, cardGone);
-      if (status == MFRC522_I2C::STATUS_OK) {
-        blocksWritten++;
-      } else {
-        writeFailures++;
-        emitBlockError("write", sector, block, status);
-        if (cardGone) break;
-      }
-    }
-    haltAndStopCrypto();
-  }
-
-  haltAndStopCrypto();
-  lastAutoTriggeredUid = destUid;
-
-  emitStoredSummary("write", slot, dump, writeFailures == 0 ? "ok" : "partial", blocksWritten, writeFailures);
-  writeDone = blocksWritten > 0;
-  const char* writeTitle = "Write failed";
-  if (writeFailures == 0 && blocksWritten > 0) writeTitle = "Write complete";
-  else if (writeDone) writeTitle = "Write partial";
-  drawLines(writeTitle,
-            slotTitle(slot) + " v" + String(dump.version),
-            "Written: " + String(blocksWritten),
-            "Failures: " + String(writeFailures));
-}
-
-void writeStoredDumpToPresentClassic1k(uint8_t slot) {
-  if (!selectPresentCard("write")) return;
-  writeStoredDumpToSelectedClassic1k(slot);
 }
 
 // Builds a validated writable sector trailer from a stored dump. Refuses
@@ -2110,18 +1964,20 @@ bool buildTrailerForWrite(const StoredDump& dump, uint8_t sector, byte out[kClas
                               dump.keyB[sector], dump.keyBKnown[sector], out);
 }
 
-// Full clone of a stored dump onto the present (magic) card:
+// Unified smart write of a stored slot onto any newly placed Classic 1K card:
 //   1) Data blocks (verified by readback, Key A + Key B fallback)
 //   2) Block 0 / UID BEFORE sector trailers so Sector 0 stays writable:
 //      Try 1 — gen2/CUID direct authenticated write + re-select/readback verify
 //      Try 2 — gen1a backdoor (0x40/0x43) ONLY if gen2 failed and card present
+//      Fixed-UID cards (e.g. M5Stack F08) are reported cleanly as "Data written"
+//      with 0 data errors rather than a false failure.
 //   3) Sector trailers LAST (only when cloneWriteTrailers is enabled, with
 //      access-bit complement validation to prevent bricking sectors).
-void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
+void writeStoredDumpToSelectedClassic1k(uint8_t slot) {
   StoredDump& dump = storedDumps[slot];
   if (!dump.valid) {
     emitMessage("error", slotTitle(slot) + " is empty; read a source card first");
-    drawLines("Clone blocked", slotTitle(slot) + " empty", "Select READ first");
+    drawLines("Write blocked", slotTitle(slot) + " empty", "Press R to read first");
     return;
   }
 
@@ -2131,14 +1987,14 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   const String destUid = uidToString();
   const uint8_t destUidSize = rfid.uid.size;
   if (!rfidIsClassic1kCompatibleSak(sak)) {
-    emitMessage("error", "clone supports MIFARE Classic 1K only; detected " + typeName);
-    drawLines("Clone unsupported", "Need MIFARE 1K", "Detected:", typeName);
+    emitMessage("error", "write supports MIFARE Classic 1K only; detected " + typeName);
+    drawLines("Write unsupported", "Need MIFARE 1K", "Detected:", typeName);
     haltAndStopCrypto();
     return;
   }
 
   uint8_t blocksWritten = 0;
-  uint8_t writeFailures = 0;
+  uint8_t dataFailures = 0;
   uint8_t trailersWritten = 0;
   bool block0Written = false;
   bool magicGen1 = false;
@@ -2146,24 +2002,25 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   bool cardAlreadySelected = true;
   SectorKeyCache keyCache;
 
-  // 1) Data blocks (no block 0, no trailers yet).
+  // 1) Copyable data blocks (no block 0, no trailers yet).
   for (uint8_t sector = 0; sector < kClassic1kSectors; ++sector) {
     {
       auto& d = M5.Display;
       const int W = d.width();
       d.fillScreen(kColBg);
       resultScreenActive = true;
-      d.fillRect(0, 0, W, 16, kColClone);
-      d.setTextColor(kColBg, kColClone); d.setTextSize(1);
-      d.setCursor(5, 4); d.print("Cloning...");
+      resultScreenIsSuccess = false;
+      d.fillRect(0, 0, W, 16, kColWrite);
+      d.setTextColor(kColBg, kColWrite); d.setTextSize(1);
+      d.setCursor(5, 4); d.print("Writing...");
       d.setTextColor(kColText, kColBg);
-      d.setCursor(4, 22); d.printf("Dest: %s", destUid.c_str());
+      d.setCursor(4, 22); d.printf("Card: %s", destUid.c_str());
       d.setCursor(4, 36); d.printf("Sector %u / %u", (unsigned)sector + 1, (unsigned)kClassic1kSectors);
       const int pbX = 4, pbY = 52, pbW = W - 8;
       d.drawRect(pbX, pbY, pbW, 8, kColDim);
-      d.fillRect(pbX+1, pbY+1, (pbW-2)*(sector+1)/kClassic1kSectors, 6, kColClone);
+      d.fillRect(pbX+1, pbY+1, (pbW-2)*(sector+1)/kClassic1kSectors, 6, kColWrite);
       d.setTextColor(kColDim, kColBg);
-      d.setCursor(4, 68); d.printf("Blocks: %u  UID: pending", (unsigned)blocksWritten);
+      d.setCursor(4, 68); d.printf("Blocks: %u  Errors: %u", (unsigned)blocksWritten, (unsigned)dataFailures);
       M5Cardputer.update();
     }
     const uint8_t firstBlock = sector * 4;
@@ -2179,8 +2036,8 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
     bool cardGone = false;
     if (!authenticateDestSector(sector, destUid, dump, cardAlreadySelected, cardGone,
                                 keyCache, activeKeyType, activeKey)) {
-      writeFailures += sectorWorkBlocks;
-      emitBlockError("auth_clone", sector, firstBlock, MFRC522_I2C::STATUS_ERROR);
+      dataFailures += sectorWorkBlocks;
+      emitBlockError("auth_write", sector, firstBlock, MFRC522_I2C::STATUS_ERROR);
       continue;
     }
 
@@ -2194,8 +2051,8 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
         blocksWritten++;
         blockWrittenOk[block] = true;
       } else {
-        writeFailures++;
-        emitBlockError("clone", sector, block, status);
+        dataFailures++;
+        emitBlockError("write", sector, block, status);
         if (cardGone) break;
       }
     }
@@ -2210,6 +2067,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   byte gen1aWriteStatus = 0;
   Gen1aDiag gen1aDiag;
   const char* block0VerifyState = "not_run";
+  const char* uidStatus = "skipped";
   auto readMatchesBlock0 = [&]() {
     byte readBuf[18] = {};
     byte readLen = sizeof(readBuf);
@@ -2248,9 +2106,9 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
     const uint8_t srcUidLen = dump.sourceUidSize ? dump.sourceUidSize
                                                  : rfidInferUidSizeFromString(dump.sourceUid.c_str());
     if (destUidSize != 4 || !rfidBlock0ValidFor4ByteClone(dump.data[0], srcUidLen)) {
-      writeFailures++;
+      uidStatus = "invalid_block0";
       block0VerifyState = "invalid_source_block0";
-      emitBlockError("clone_block0_invalid", 0, 0, MFRC522_I2C::STATUS_INVALID);
+      emitBlockError("write_block0_invalid", 0, 0, MFRC522_I2C::STATUS_INVALID);
       emitMessage("error", "block 0 safety guard: need 4-byte UID with valid BCC/SAK/ATQA (src=" +
                                String(srcUidLen) + "B, dest=" + String(destUidSize) + "B)");
     } else {
@@ -2269,6 +2127,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
           haltAndStopCrypto();
           if (gen2WriteStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
             block0Written = true;
+            uidStatus = "copied_gen2";
             blocksWritten++;
           }
         } else {
@@ -2285,13 +2144,13 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
             magicGen1 = true;
             // While Gen1a backdoor is open, retry any data blocks that failed
             // normal auth in Step 1 (e.g. reused Gen1a card with unknown keys).
-            if (writeFailures > 0) {
+            if (dataFailures > 0) {
               for (uint8_t blk = 1; blk < kClassic1kBlocks; ++blk) {
                 if (!isCopyableClassicDataBlock(blk) || !dump.readable[blk] || blockWrittenOk[blk]) continue;
                 if (rfid.MIFARE_Write(blk, dump.data[blk], kClassicBlockSize) == MFRC522_I2C::STATUS_OK) {
                   blockWrittenOk[blk] = true;
                   blocksWritten++;
-                  if (writeFailures > 0) writeFailures--;
+                  if (dataFailures > 0) dataFailures--;
                 }
               }
             }
@@ -2299,6 +2158,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
           haltAndStopCrypto();
           if (gen1aWriteStatus == MFRC522_I2C::STATUS_OK && verifyBlock0OnCard()) {
             block0Written = true;
+            uidStatus = "copied_gen1a";
             blocksWritten++;
           } else {
             magicGen1 = false;
@@ -2307,8 +2167,7 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
       }
 
       if (!block0Written) {
-        writeFailures++;
-        emitBlockError("clone_block0", 0, 0, gen1aWriteStatus ? gen1aWriteStatus : gen2WriteStatus);
+        uidStatus = cardGoneDuringGen2 ? "card_lifted" : "fixed_card";
       }
     }
   }
@@ -2325,8 +2184,8 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
       }
       byte trailer[kClassicBlockSize] = {};
       if (!buildTrailerForWrite(dump, sector, trailer)) {
-        writeFailures++;
-        emitBlockError("clone_trailer_invalid", sector, trailerBlock, MFRC522_I2C::STATUS_INVALID);
+        dataFailures++;
+        emitBlockError("write_trailer_invalid", sector, trailerBlock, MFRC522_I2C::STATUS_INVALID);
         continue;
       }
       byte keyType = MFRC522_I2C::PICC_CMD_MF_AUTH_KEY_A;
@@ -2334,8 +2193,8 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
       bool cardGone = false;
       if (!authenticateDestSector(sector, activeUid, dump, trailerAlreadySelected, cardGone,
                                   keyCache, keyType, key)) {
-        writeFailures++;
-        emitBlockError("auth_clone_trailer", sector, trailerBlock, MFRC522_I2C::STATUS_ERROR);
+        dataFailures++;
+        emitBlockError("auth_write_trailer", sector, trailerBlock, MFRC522_I2C::STATUS_ERROR);
         continue;
       }
       const byte status = writeBlockWithKeyBFallback(
@@ -2344,8 +2203,8 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
       if (status == MFRC522_I2C::STATUS_OK) {
         trailersWritten++;
       } else {
-        writeFailures++;
-        emitBlockError("clone_trailer", sector, trailerBlock, status);
+        dataFailures++;
+        emitBlockError("write_trailer", sector, trailerBlock, status);
       }
       haltAndStopCrypto();
     }
@@ -2353,9 +2212,9 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
 
   haltAndStopCrypto();
 
-  // Keep lastCard / auto-trigger synchronized with the post-clone UID so the
-  // 50 ms preview poll does not immediately treat the cloned card as a brand-new
-  // card and overwrite the result screen.
+  // Keep lastCard / auto-trigger synchronized with the post-write UID so the
+  // 50 ms preview poll does not treat a UID-changed magic card as a new card
+  // and overwrite the result screen.
   lastCard.valid = true;
   lastCard.uid = activeUid;
   lastCard.seenAtMs = millis();
@@ -2364,9 +2223,13 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   const char* magicType = "none";
   if (block0Written) magicType = magicGen1 ? "gen1a" : "gen2";
 
-  emitEventPrefix("clone");
+  const char* jsonResult = "failed";
+  if (dataFailures == 0 && blocksWritten > 0) jsonResult = "ok";
+  else if (blocksWritten > 0 || block0Written) jsonResult = "partial";
+
+  emitEventPrefix("write");
   Serial.print(",\"result\":");
-  printJsonString((block0Written && writeFailures == 0) ? "ok" : "partial");
+  printJsonString(jsonResult);
   Serial.print(",\"slot\":");
   Serial.print(slot + 1);
   Serial.print(",\"version\":");
@@ -2377,6 +2240,8 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   printJsonString(destUid);
   Serial.print(",\"post_uid\":");
   printJsonString(activeUid);
+  Serial.print(",\"uid_status\":");
+  printJsonString(uidStatus);
   Serial.print(",\"uid_verified\":");
   Serial.print(block0Written ? "true" : "false");
   Serial.print(",\"magic_type\":");
@@ -2402,26 +2267,38 @@ void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
   Serial.print(",\"trailers_written\":");
   Serial.print(trailersWritten);
   Serial.print(",\"write_failures\":");
-  Serial.print(writeFailures);
+  Serial.print(dataFailures);
   Serial.println('}');
   Serial.flush();
 
   writeDone = blocksWritten > 0 || block0Written;
-  const char* title = "Clone failed";
-  if (block0Written && writeFailures == 0) title = "Clone complete";
-  else if (writeDone) title = "Clone partial";
+  const char* title = "Write failed";
+  if (block0Written && dataFailures == 0) title = "Write complete";
+  else if (dataFailures == 0 && blocksWritten > 0) title = "Data written";
+  else if (writeDone) title = "Write partial";
 
-  const char* uidLine = "UID kept (not magic)";
+  const char* uidLine = "UID fixed (not magic)";
   if (block0Written) uidLine = magicGen1 ? "UID copied (gen1)" : "UID copied (gen2)";
+  else if (strcmp(uidStatus, "invalid_block0") == 0) uidLine = "UID skipped (not 4B)";
+  else if (strcmp(uidStatus, "card_lifted") == 0) uidLine = "UID skipped (card lifted)";
 
+  String line3 = "Errors: " + String(dataFailures);
+  if (dataFailures == 0 && dumpHasNonDefaultKeys(dump) && !cloneWriteTrailers) {
+    line3 = "Tip: M -> Trailers ON";
+  }
   drawLines(title, uidLine,
             "Blocks: " + String(blocksWritten) + (cloneWriteTrailers ? "  Trl: " + String(trailersWritten) : ""),
-            "Failures: " + String(writeFailures));
+            line3,
+            "ENTER/Esc home   R read");
 }
 
-void cloneStoredDumpToPresentClassic1k(uint8_t slot) {
-  if (!selectPresentCard("clone")) return;
-  cloneStoredDumpToSelectedClassic1k(slot);
+void writeStoredDumpToPresentClassic1k(uint8_t slot) {
+  if (!selectPresentCard("write")) return;
+  writeStoredDumpToSelectedClassic1k(slot);
+}
+
+void cloneStoredDumpToSelectedClassic1k(uint8_t slot) {
+  writeStoredDumpToSelectedClassic1k(slot);
 }
 
 // Read-only hardware & card probe for live debugging.
@@ -2565,88 +2442,6 @@ void verifyStoredDumpAgainstPresentCard(uint8_t slot) {
             "Unread: " + String(dataUnreadable) + "  TrlDiff: " + String(trailerAccessMismatched));
 }
 
-void writeLiteralDataBlock(const String& command) {
-  const int firstSpace = command.indexOf(' ');
-  const int secondSpace = firstSpace < 0 ? -1 : command.indexOf(' ', firstSpace + 1);
-  if (firstSpace < 0 || secondSpace < 0) {
-    emitMessage("error", "usage: write-block <block 1-62 non-trailer> <32 hex chars> confirm");
-    drawLines("write-block usage", "write-block <block>", "<32 hex> confirm");
-    return;
-  }
-
-  String blockToken = command.substring(firstSpace + 1, secondSpace);
-  String dataToken = command.substring(secondSpace + 1);
-  blockToken.trim();
-  dataToken.trim();
-
-  const int parsedBlock = parseClassicBlockNumber(blockToken);
-  if (parsedBlock < 0) {
-    emitMessage("error", "invalid MIFARE Classic 1K block: " + blockToken);
-    drawLines("Write blocked", "Invalid block", blockToken);
-    return;
-  }
-
-  const uint8_t block = (uint8_t)parsedBlock;
-  if (!isCopyableClassicDataBlock(block)) {
-    emitMessage("error", "refusing write-block for UID/block0 or sector trailer: block " + String(block));
-    drawLines("Write blocked", "Block not editable", "Block: " + String(block));
-    return;
-  }
-
-  byte payload[kClassicBlockSize] = {};
-  if (!parseClassicBlockHex(dataToken, payload)) {
-    emitMessage("error", "write-block data must be exactly 32 hex chars");
-    drawLines("Write blocked", "Need 16 bytes", "32 hex chars");
-    return;
-  }
-
-  if (!selectPresentCard("write-block")) return;
-
-  const uint8_t piccType = rfid.PICC_GetType(rfid.uid.sak);
-  const String typeName = rfid.PICC_GetTypeName(piccType);
-  const String destUid = uidToString();
-  if (piccType != MFRC522_I2C::PICC_TYPE_MIFARE_1K) {
-    emitMessage("error", "write-block supports MIFARE Classic 1K only; detected " + typeName);
-    drawLines("Write unsupported", "Need MIFARE 1K", "Detected:", typeName);
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
-    return;
-  }
-
-  const uint8_t sector = block / 4;
-  const uint8_t firstBlock = sector * 4;
-  byte sectorKey[kClassicKeySize];
-  byte status = MFRC522_I2C::STATUS_ERROR;
-  if (authenticateSectorWithDictionary(firstBlock, sectorKey)) {
-    status = rfid.MIFARE_Write(block, payload, kClassicBlockSize);
-  }
-
-  emitEventPrefix("block_write");
-  Serial.print(",\"uid\":");
-  printJsonString(destUid);
-  Serial.print(",\"block\":");
-  Serial.print(block);
-  Serial.print(",\"sector\":");
-  Serial.print(sector);
-  Serial.print(",\"result\":");
-  printJsonString(status == MFRC522_I2C::STATUS_OK ? "ok" : "failed");
-  Serial.print(",\"status\":");
-  Serial.print(status);
-  Serial.print(",\"data\":");
-  printJsonString(bytesToHex(payload, kClassicBlockSize));
-  Serial.println('}');
-  Serial.flush();
-
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
-
-  if (status == MFRC522_I2C::STATUS_OK) {
-    drawLines("Block written", "UID: " + destUid, "Block: " + String(block), bytesToHex(payload, 4) + "...");
-  } else {
-    drawLines("Write failed", "UID: " + destUid, "Block: " + String(block), "Status: " + String(status));
-  }
-}
-
 String commandTail(const String& command, const char* verb) {
   String tail = command.substring(strlen(verb));
   tail.trim();
@@ -2706,7 +2501,7 @@ void executeSelectedAction() {
   switch (selectedMode) {
     case UiMode::Read: {
       // Reading into a slot that already holds data needs an explicit choice:
-      // Enter again to overwrite, or Esc/backtick to keep the existing dump.
+      // Enter again to overwrite, or Esc to keep the existing dump.
       if (storedDumps[selectedSlot].valid && !isArmedAction(PendingAction::ReadOverwrite)) {
         armSelection(PendingAction::ReadOverwrite, RfidArmOrigin::PhysicalKeyboard);
         emitMessage("armed", "slot has data; Enter=overwrite, Esc=keep for " + slotTitle(selectedSlot));
@@ -2720,7 +2515,7 @@ void executeSelectedAction() {
     case UiMode::Write: {
       if (!storedDumps[selectedSlot].valid) {
         emitMessage("error", "write blocked: " + slotTitle(selectedSlot) + " is empty");
-        drawLines("Write blocked", slotTitle(selectedSlot) + " empty", "Read a slot first");
+        drawLines("Write blocked", slotTitle(selectedSlot) + " empty", "Press R to read first");
         return;
       }
       if (!isArmedAction(PendingAction::WriteSlot)) {
@@ -2731,22 +2526,6 @@ void executeSelectedAction() {
       }
       cancelArm();
       writeStoredDumpToPresentClassic1k(selectedSlot);
-      return;
-    }
-    case UiMode::Clone: {
-      if (!storedDumps[selectedSlot].valid) {
-        emitMessage("error", "clone blocked: " + slotTitle(selectedSlot) + " is empty");
-        drawLines("Clone blocked", slotTitle(selectedSlot) + " empty", "Read a slot first");
-        return;
-      }
-      if (!isArmedAction(PendingAction::CloneSlot)) {
-        armSelection(PendingAction::CloneSlot, RfidArmOrigin::PhysicalKeyboard);
-        emitMessage("armed", "CLONE armed for " + slotSummary(selectedSlot) + " (rewrites UID+block0); Enter again within 8s");
-        drawArmedScreen();
-        return;
-      }
-      cancelArm();
-      cloneStoredDumpToPresentClassic1k(selectedSlot);
       return;
     }
   }
@@ -2818,9 +2597,13 @@ void handleKeyboardUi() {
     return;
   }
 
-  if (pendingAction != PendingAction::None && !rfidArmStillValid(millis(), armedUntilMs)) {
-    cancelArm();
-    drawHome("Arm expired");
+  if (pendingAction != PendingAction::None) {
+    if (!rfidArmStillValid(millis(), armedUntilMs)) {
+      cancelArm();
+      drawHome("Arm expired");
+    } else if (pendingAction != PendingAction::ClearSlot) {
+      drawArmedScreen();
+    }
   }
 
   if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) {
@@ -2831,7 +2614,7 @@ void handleKeyboardUi() {
 
   if (hasWord(status, '`', '~')) {
     cancelArm();
-    drawHome("Cancelled");
+    drawHome("Home");
     return;
   }
 
@@ -2850,55 +2633,45 @@ void handleKeyboardUi() {
 
   if (status.enter) {
     beep();
+    if (resultScreenActive && resultScreenIsSuccess && pendingAction == PendingAction::None) {
+      drawHome();
+      return;
+    }
     executeSelectedAction();
     return;
   }
 
-  // Up/Down pick which row the arrows steer; Left/Right move within that row.
-  if (hasWord(status, ';', ':')) {  // Up -> mode row
-    setFocusRow(kFocusModeRow);
+  // Direct 1-step navigation: Up/Down/Space/Tab toggle READ <-> WRITE;
+  // Left/Right move between slots 1..4. No focus-row switching needed.
+  if (hasWord(status, ';', ':') || hasWord(status, '.', '>') ||
+      hasWord(status, ' ') || status.tab) {
+    toggleMode();
     return;
   }
 
-  if (hasWord(status, '.', '>')) {  // Down -> slot row
-    setFocusRow(kFocusSlotRow);
+  if (hasWord(status, ',', '<')) {
+    moveSlot(-1);
     return;
   }
 
-  if (hasWord(status, ',', '<')) {  // Left -> previous in focused row
-    if (focusRow == kFocusModeRow) cycleMode(-1);
-    else moveSlot(-1);
-    return;
-  }
-
-  if (hasWord(status, '/', '?')) {  // Right -> next in focused row
-    if (focusRow == kFocusModeRow) cycleMode(1);
-    else moveSlot(1);
+  if (hasWord(status, '/', '?')) {
+    moveSlot(1);
     return;
   }
 
   if (hasWord(status, 'r', 'R')) {
-    focusRow = kFocusModeRow;
     setSelection(UiMode::Read, selectedSlot);
     return;
   }
 
-  if (hasWord(status, 'w', 'W')) {
-    focusRow = kFocusModeRow;
+  if (hasWord(status, 'w', 'W') || hasWord(status, 'c', 'C')) {
     setSelection(UiMode::Write, selectedSlot);
-    return;
-  }
-
-  if (hasWord(status, 'c', 'C')) {
-    focusRow = kFocusModeRow;
-    setSelection(UiMode::Clone, selectedSlot);
     return;
   }
 
   for (uint8_t slot = 0; slot < kDumpSlotCount; ++slot) {
     const char key = (char)('1' + slot);
     if (hasWord(status, key)) {
-      focusRow = kFocusSlotRow;
       selectSlot(slot);
       return;
     }
@@ -2931,8 +2704,7 @@ void pollCardPreview() {
   lastCard.typeName = typeName;
   lastCard.seenAtMs = now;
 
-  if (armedCardUid.length() == 0 &&
-      (pendingAction == PendingAction::WriteSlot || pendingAction == PendingAction::CloneSlot)) {
+  if (armedCardUid.length() == 0 && pendingAction == PendingAction::WriteSlot) {
     armedCardUid = uid;
   }
 
@@ -2949,13 +2721,13 @@ void pollCardPreview() {
     Serial.flush();
   }
 
-  // Auto-trigger: when a new card is placed on the home HUD, start the
-  // appropriate action without waiting for Enter — only prompt confirmation
-  // when it would overwrite existing data. Never auto-trigger over a result
-  // screen (e.g. right after CLONE changes the card's UID) or options menu.
+  // Auto-trigger: when a new card is tapped on the home HUD (or after lifting
+  // the finished card from a success screen for seamless batch writing), start
+  // or arm the mode action immediately. Never auto-trigger over error screens
+  // or the options overlay.
   const bool alreadyTriggered = (uid == lastAutoTriggeredUid);
   if (isNewCard && !alreadyTriggered && pendingAction == PendingAction::None &&
-      !resultScreenActive && !optionsOpen) {
+      (!resultScreenActive || resultScreenIsSuccess) && !optionsOpen) {
     lastAutoTriggeredUid = uid;
 
     if (selectedMode == UiMode::Read) {
@@ -2980,14 +2752,6 @@ void pollCardPreview() {
     if (selectedMode == UiMode::Write && storedDumps[selectedSlot].valid) {
       armSelection(PendingAction::WriteSlot, RfidArmOrigin::AutoCard);
       emitMessage("auto", "card detected; write armed for " + slotSummary(selectedSlot) + " — Enter to confirm");
-      drawArmedScreen();
-      haltAndStopCrypto();
-      return;
-    }
-
-    if (selectedMode == UiMode::Clone && storedDumps[selectedSlot].valid) {
-      armSelection(PendingAction::CloneSlot, RfidArmOrigin::AutoCard);
-      emitMessage("auto", "card detected; clone armed for " + slotSummary(selectedSlot) + " — Enter to confirm");
       drawArmedScreen();
       haltAndStopCrypto();
       return;
@@ -3023,14 +2787,11 @@ void processCommand(String command) {
     if (mode == "read") {
       setSelection(UiMode::Read, selectedSlot);
       emitStatus("mode");
-    } else if (mode == "write") {
+    } else if (mode == "write" || mode == "clone") {
       setSelection(UiMode::Write, selectedSlot);
       emitStatus("mode");
-    } else if (mode == "clone") {
-      setSelection(UiMode::Clone, selectedSlot);
-      emitStatus("mode");
     } else {
-      emitMessage("error", "usage: mode read|write|clone");
+      emitMessage("error", "usage: mode read|write");
     }
   } else if (command == "slot") {
     emitSlots();
@@ -3106,9 +2867,9 @@ void processCommand(String command) {
     if (parsedSlot < 0) {
       emitMessage("error", "usage: clone [slot 1-" + String(kDumpSlotCount) + "] confirm");
     } else if (!confirmed) {
-      emitMessage("error", "clone rewrites UID/block 0 and needs a MAGIC card; confirm: clone " + String(parsedSlot + 1) + " confirm");
-      drawLines("Clone blocked", slotSummary((uint8_t)parsedSlot), "Serial needs confirm", "needs MAGIC card");
-    } else if (serialDestructiveCardReady(PendingAction::CloneSlot, UiMode::Clone,
+      emitMessage("error", "clone aliases unified write; confirm: write " + String(parsedSlot + 1) + " confirm");
+      drawLines("Write blocked", slotSummary((uint8_t)parsedSlot), "Serial needs confirm");
+    } else if (serialDestructiveCardReady(PendingAction::WriteSlot, UiMode::Write,
                                           (uint8_t)parsedSlot, "clone")) {
       cancelArm();
       cloneStoredDumpToSelectedClassic1k((uint8_t)parsedSlot);
@@ -3197,7 +2958,7 @@ void processCommand(String command) {
   } else if (command == "version") {
     emitMessage("version", String(kFwName) + " " + runningVersion());
   } else if (command == "help") {
-    emitMessage("help", "commands: status, slots, next, ui, mode read|write|clone, slot <1-4>, scan, probe, verify [slot], store [slot] [confirm], dump [slot], write [slot] confirm, clone [slot] confirm, write-block <block> <32hex> confirm, keys, key add <12hex>, key clear confirm, key reset confirm, trailers on|off, sd, clear [slot] confirm|clear all confirm, reset-rfid, version, help");
+    emitMessage("help", "commands: status, slots, next, ui, mode read|write, slot <1-4>, scan, probe, verify [slot], store [slot] [confirm], dump [slot], write [slot] confirm, clone [slot] confirm, write-block <block> <32hex> confirm, keys, key add <12hex>, key clear confirm, key reset confirm, trailers on|off, sd, clear [slot] confirm|clear all confirm, reset-rfid, version, help");
   } else {
     emitMessage("error", "unknown command: " + command);
   }
@@ -3249,15 +3010,16 @@ void runBootSequence() {
   const bool buf = cv.createSprite(W, H);
 
   const uint32_t start = millis();
+  constexpr uint32_t kBootSplashMs = 1100;
   for (;;) {
     M5Cardputer.update();
     const uint32_t t = millis() - start;
-    const bool loaded = t > 1300;
-    if (loaded && ((M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) ||
-                   Serial.available() > 0)) {
+    if (t >= kBootSplashMs ||
+        (t >= 200 && ((M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) ||
+                      Serial.available() > 0))) {
       break;
     }
-    if (!buf) { delay(30); continue; }  // no back-buffer: skip drawing, still wait for key
+    if (!buf) { delay(30); continue; }
 
     cv.fillScreen(kColBg);
     cv.drawRoundRect(1, 1, W - 2, H - 2, 6, 0x2104);  // bezel frame
@@ -3312,22 +3074,14 @@ void runBootSequence() {
     }
     cv.fillCircle(bcx, bcy, 3 + (((int)(t / 600)) & 1), RED);  // small, slow-pulsing core
 
-    // Stage label / prompt above a full-width red progress bar.
+    // Progress bar fills smoothly over kBootSplashMs then enters the HUD.
     const int pbX = 12, pbW = W - 24, pbY = 118;
     cv.drawRect(pbX, pbY, pbW, 6, kColDim);
-    if (!loaded) {
-      cv.fillRect(pbX + 1, pbY + 1, (pbW - 2) * (int)t / 1300, 4, RED);
-      cv.setTextColor(kColDim, kColBg);
-      cv.setCursor(pbX, 110);
-      cv.print("INITIALISING");
-    } else {
-      cv.fillRect(pbX + 1, pbY + 1, pbW - 2, 4, RED);
-      if (((int)(t / 700)) & 1) {  // slow ~1.4s blink
-        cv.setTextColor(kColText, kColBg);
-        cv.setCursor(pbX, 110);
-        cv.print("PRESS ANY KEY");
-      }
-    }
+    const int fillW = (pbW - 2) * (int)(t < kBootSplashMs ? t : kBootSplashMs) / (int)kBootSplashMs;
+    cv.fillRect(pbX + 1, pbY + 1, fillW, 4, RED);
+    cv.setTextColor(kColDim, kColBg);
+    cv.setCursor(pbX, 110);
+    cv.print("READY");
 
     // Credit + real version (bottom-left)
     cv.setTextColor(kColDim, kColBg);
